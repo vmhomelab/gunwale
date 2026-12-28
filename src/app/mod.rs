@@ -34,7 +34,7 @@ mod workspaces;
 
 pub use extensions::ExtensionEvent;
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
