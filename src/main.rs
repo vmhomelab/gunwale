@@ -80,7 +80,7 @@ impl Profile {
         }
         // The engine runs already when the window of a site is open.
         let only_websites_left = beside.is_some() || self.forget_own_pages(&config);
-        let browser = self.window(target, config, session, urls, beside, None)?;
+        let mut browser = self.window(target, config, session, urls, beside, None)?;
         if !only_websites_left {
             browser.forget_forms();
         }
@@ -419,6 +419,7 @@ fn main() {
     };
 
     let mut restart: Option<Helper> = None;
+    let mut relaunch = false;
     let mut ending: Option<Ending> = None;
 
     event_loop.run(move |event, target, control_flow| {
@@ -426,6 +427,7 @@ fn main() {
         let mut quit = false;
         let last_event = matches!(event, Event::LoopDestroyed);
         match event {
+            Event::UserEvent(UserEvent::Extension { event, .. }) if ending.is_some() => event.discard(),
             // Every window is closed. A launch that comes now gets no answer: that copy opens a
             // window of its own as soon as this one has left the profile.
             _ if ending.is_some() => {}
@@ -515,6 +517,7 @@ fn main() {
                         b.handle_user_event(UserEvent::Menu(choice));
                     }
                 }
+                UserEvent::Extension { window, event } if !windows.contains_key(&window) => event.discard(),
                 other => {
                     if let Some(win_id) = event_window_id(&other)
                         && let Some(b) = windows.get_mut(&win_id)
@@ -536,6 +539,11 @@ fn main() {
         // An update is ready: close every window as if the person had, then let the helper work.
         if let Some(helper) = windows.values_mut().find_map(Browser::take_restart) {
             restart = Some(helper);
+            quit = true;
+            windows.values_mut().filter(|b| !b.is_private()).for_each(Browser::will_restart);
+        }
+        if windows.values_mut().any(Browser::take_relaunch) {
+            relaunch = true;
             quit = true;
             windows.values_mut().filter(|b| !b.is_private()).for_each(Browser::will_restart);
         }
@@ -566,6 +574,8 @@ fn main() {
                 None => {
                     if let Some(helper) = restart.take() {
                         helper.go();
+                    } else if std::mem::take(&mut relaunch) {
+                        open_again();
                     }
                     ControlFlow::Exit
                 }
@@ -581,6 +591,14 @@ fn main() {
             None => ControlFlow::Wait,
         };
     });
+}
+
+/// Start the program again. The new copy waits until this one has left the profile.
+fn open_again() {
+    let started = std::env::current_exe().and_then(|program| std::process::Command::new(program).spawn());
+    if let Err(e) = started {
+        tracing::error!("could not start again: {e}");
+    }
 }
 
 fn event_window_id(event: &UserEvent) -> Option<WindowId> {
@@ -608,6 +626,7 @@ fn event_window_id(event: &UserEvent) -> Option<WindowId> {
         | UserEvent::AdblockLoaded { window }
         | UserEvent::ListsChecked { window, .. }
         | UserEvent::DiagnosticsReady { window, .. }
+        | UserEvent::Extension { window, .. }
         | UserEvent::DeferredNavigationAbort { window, .. }
         | UserEvent::UninstallStarted { window, .. }
         | UserEvent::WindowSignal { window, .. } => Some(*window),

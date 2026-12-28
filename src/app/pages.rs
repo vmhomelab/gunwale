@@ -1340,14 +1340,14 @@ impl Browser {
     }
 
     /// The end is told as [`UserEvent::DataCleared`].
-    fn clear_engine(&self, kinds: ClearKinds) {
+    fn clear_engine(&mut self, kinds: ClearKinds) {
         let (proxy, window) = (self.proxy.clone(), self.views.window_id());
         let done = move |ok| drop(proxy.send_event(UserEvent::DataCleared { window, ok }));
         self.views.clear_data(kinds, Box::new(done));
     }
 
     /// The engine forgets what was typed in the forms of every website.
-    pub fn forget_forms(&self) {
+    pub fn forget_forms(&mut self) {
         self.views.clear_data(ClearKinds { forms: true, ..Default::default() }, Box::new(|_| {}));
     }
 
@@ -1445,6 +1445,7 @@ impl Browser {
         let _ = std::fs::remove_file(self.paths.workspaces_file());
         super::webapps::forget_all(&self.paths);
         self.workspace = None;
+        let extensions = self.remove_all_extensions();
         self.paths.wallpaper().remove();
         self.notes_text.clear();
         // After the last words that may still wait to be saved.
@@ -1459,15 +1460,16 @@ impl Browser {
         self.tell_windows(News::ForgetVisits);
         self.tell_windows(News::Downloads { cleared: true });
         self.tell_windows(News::Scripts(Vec::new()));
-        let of_browser = [self.paths.session_file(), self.paths.config_file()];
+        let of_browser = [self.paths.session_file(), self.paths.config_file(), self.paths.extensions_file()];
         for file in of_browser.into_iter().chain([self.paths.workspaces_file(), self.paths.apps_file()]) {
             let _ = std::fs::remove_file(crate::config::set_aside(&file));
         }
         self.stats.take_delta();
         self.storage.send(Job::ResetStats);
 
-        let pending = 2 + u8::from(self.clear_machine(None));
-        self.clearing = Some(ClearJob { reply, pending, ok: vault.is_ok(), is_factory_reset: true });
+        let pending = 2 + u8::from(self.clear_machine(None)) + u8::from(extensions.is_none());
+        let ok = vault.is_ok() && extensions != Some(false);
+        self.clearing = Some(ClearJob { reply, pending, ok, is_factory_reset: true });
         let tag = self.new_tag(QueryTarget::Clear);
         self.storage.send(Job::Clear {
             tag,

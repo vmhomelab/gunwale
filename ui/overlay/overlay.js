@@ -85,6 +85,7 @@
     palette: "M8 2.5a5.5 5.5 0 1 0 0 11h.8a1.5 1.5 0 0 0 1.2-2.4 1.3 1.3 0 0 1 1-2.1h1.2a1.8 1.8 0 0 0 1.3-1.8A5.5 5.5 0 0 0 8 2.5ZM5.5 6.8h.01M8 5.2h.01M10.5 6.4h.01",
     edit: "M10.6 3.2l2.2 2.2-7 7H3.6v-2.2Z",
     trash: "M3 4.5h10M6 4.5V3.2a.7.7 0 0 1 .7-.7h2.6a.7.7 0 0 1 .7.7v1.3M4.4 4.5l.6 8a1 1 0 0 0 1 1h4a1 1 0 0 0 1-1l.6-8",
+    puzzle: "M6.3 3.9a1.6 1.6 0 1 1 3.2 0h2.3a1 1 0 0 1 1 1v2.2a1.6 1.6 0 1 0 0 3.2v2.2a1 1 0 0 1-1 1H9.5a1.6 1.6 0 1 0-3.2 0H4a1 1 0 0 1-1-1v-2.3a1.6 1.6 0 1 0 0-3.2V4.9a1 1 0 0 1 1-1Z",
     private: "M2 7.5h12M4.3 7.5 5.4 3.5h5.2l1.1 4M7.2 11.2h1.6" + circle(5.2, 11.2, 2) + circle(10.8, 11.2, 2),
   };
 
@@ -1398,6 +1399,194 @@
   }
 
   // ------------------------------------------------------------------
+  // Extensions: the ones that are on, and what a new one may do
+  // ------------------------------------------------------------------
+
+  // Its own picture comes from Rust as a data: address, made again from the original file.
+  function extensionIcon(item) {
+    if (!item.icon || item.icon.indexOf("data:image/png;base64,") !== 0) return monogram(item.name || "?", "");
+    var wrap = el("span", "site-icon");
+    var img = new Image();
+    img.alt = "";
+    img.src = item.icon;
+    wrap.appendChild(img);
+    return wrap;
+  }
+
+  function openStore(edge) {
+    return function () { MB.send({ cmd: "openExtensionStore", edge: edge }); };
+  }
+
+  // Under the news that one was added: it can go to the toolbar at once.
+  function pinLine(content) {
+    var line = button("foot pin-line", null, function () {
+      MB.send({ cmd: "pinExtension", id: content.id, pinned: !content.pinned });
+    });
+    line.classList.toggle("on", !!content.pinned);
+    line.setAttribute("aria-pressed", String(!!content.pinned));
+    line.append(el("span", "", MB.t("extensions.pin")), icon(content.pinned ? "check" : "pin"));
+    return line;
+  }
+
+  function restartNote(content) {
+    var box = el("div", "body");
+    box.appendChild(el("p", "note", MB.t("extensions.restartNote")));
+    if (content.interrupts) box.appendChild(el("p", "note", MB.t("extensions.restartInterrupts")));
+    var actions = el("div", "actions");
+    actions.append(
+      button("btn", MB.t("extensions.later"), close),
+      button("btn primary", MB.t("extensions.restart"), function () { MB.send({ cmd: "restartForExtensions" }); })
+    );
+    box.appendChild(actions);
+    return box;
+  }
+
+  function renderExtensions(content) {
+    var items = Array.isArray(content.items) ? content.items : [];
+    panel.appendChild(head(icon("puzzle"), MB.t("chrome.extensions")));
+    refs = { rows: [] };
+    if (content.isEmpty) {
+      var start = el("div", "body");
+      start.appendChild(el("p", "note", MB.t("extensions.start")));
+      panel.append(
+        start,
+        foot(MB.t("extensions.chromeStore"), openStore(false)),
+        foot(MB.t("extensions.edgeStore"), openStore(true))
+      );
+    } else if (items.length) {
+      var list = el("div", "list extensions");
+      items.forEach(function (item) {
+        var line = el("div", "ext-row");
+        var row = button("row", null, function () { MB.send({ cmd: "runExtension", id: item.id }); });
+        row.append(extensionIcon(item), el("span", "row-title", item.name));
+        // Nothing opens: it only works in the pages, or the browser has to start again first.
+        row.disabled = !!content.restart || (!item.popup && !item.options);
+        if (!item.popup && !item.options) row.title = MB.t("extensions.worksAlone");
+        line.appendChild(row);
+        refs.rows.push(row);
+        if (item.options && item.popup && !content.restart) {
+          line.appendChild(iconButton("settings", "extensions.options", function () {
+            MB.send({ cmd: "openExtensionOptions", id: item.id });
+          }));
+        }
+        var pin = iconButton("pin", item.pinned ? "extensions.unpin" : "extensions.pin", function () {
+          MB.send({ cmd: "pinExtension", id: item.id, pinned: !item.pinned });
+        });
+        pin.classList.toggle("on", !!item.pinned);
+        pin.setAttribute("aria-pressed", String(!!item.pinned));
+        line.appendChild(pin);
+        list.appendChild(line);
+      });
+      panel.appendChild(list);
+    } else {
+      panel.appendChild(el("p", "empty", MB.t("extensions.none")));
+    }
+    if (content.restart) panel.appendChild(restartNote(content));
+    if (!content.isEmpty) panel.appendChild(foot(MB.t("extensions.getTitle"), openStore(false)));
+    panel.appendChild(foot(MB.t("extensions.manage"), function () {
+      openPage("settings", "extensions");
+      close();
+    }));
+  }
+
+  // Sites come as "host:example.com", everything else is a key.
+  function grantTexts(grants) {
+    var hosts = [];
+    var out = [];
+    (Array.isArray(grants) ? grants : []).forEach(function (g) {
+      if (g.indexOf("host:") === 0) hosts.push(g.slice(5));
+      else if (g.indexOf("other:") === 0) out.push(MB.t("extensions.grant.other", { name: g.slice(6) }));
+      else out.push(MB.t("extensions.grant." + g));
+    });
+    if (hosts.length) {
+      var shown = hosts.slice(0, 5).join(", ") + (hosts.length > 5 ? " (+" + (hosts.length - 5) + ")" : "");
+      out.unshift(MB.t("extensions.grant.hosts", { hosts: shown }));
+    }
+    return out;
+  }
+
+  function renderExtensionAdd(content) {
+    var name = content.name || "";
+    var body = el("div", "body");
+    var actions = el("div", "actions");
+    var glyph = icon("puzzle");
+    var title = "";
+    refs = {};
+
+    function answer(accept) {
+      return function () { MB.send({ cmd: "confirmExtension", accept: accept }); };
+    }
+
+    // A click that was meant for what was here a moment ago must not count: Rust waits as well.
+    function yes(label) {
+      var b = button("btn primary", MB.t(label), answer(true));
+      b.disabled = true;
+      later(function () { b.disabled = false; }, 550);
+      return b;
+    }
+
+    if (content.state === "asking") {
+      title = MB.t(content.update ? "extensions.askUpdateTitle" : "extensions.askTitle", { name: name });
+      glyph = extensionIcon(content);
+      var origin = { chromeStore: "fromChrome", edgeStore: "fromEdge", file: "fromFileOrigin", folder: "fromFolderOrigin" };
+      body.appendChild(el("p", "note", MB.t("extensions." + (origin[content.origin] || "fromFileOrigin")) + " · " +
+        MB.t("extensions.version", { version: content.version || "" })));
+      var said = function (heading, texts) {
+        if (!texts.length) return;
+        body.appendChild(el("h3", "section-title", MB.t(heading)));
+        var list = el("ul", "grants");
+        texts.forEach(function (text) { list.appendChild(el("li", "", text)); });
+        body.appendChild(list);
+      };
+      var texts = grantTexts(content.grants);
+      if (content.update) said("extensions.canNew", grantTexts(content.added));
+      said("extensions.can", texts);
+      if (!texts.length) body.appendChild(el("p", "note", MB.t("extensions.canNothing")));
+      (content.notes || []).forEach(function (note) {
+        body.appendChild(el("p", "note", MB.t("extensions.note." + note)));
+      });
+      if (content.origin === "file" || content.origin === "folder") {
+        body.appendChild(el("p", "note warn", MB.t("extensions.unchecked")));
+      }
+      actions.append(
+        button("btn", MB.t("extensions.cancel"), answer(false)),
+        yes(content.update ? "extensions.updateIt" : "extensions.addIt")
+      );
+    } else if (content.state === "added") {
+      title = MB.t("extensions.added", { name: name });
+      glyph = extensionIcon(content);
+      if (!content.restart) {
+        body.appendChild(el("p", "note", MB.t(content.hasPopup ? "extensions.addedPopup" : "extensions.addedAlone")));
+        actions.appendChild(button("btn primary", MB.t("extensions.close"), close));
+      }
+    } else if (content.state === "removing") {
+      title = MB.t("extensions.removeTitle", { name: name });
+      glyph = extensionIcon(content);
+      body.appendChild(el("p", "note", MB.t("extensions.removeDesc")));
+      actions.append(
+        button("btn", MB.t("extensions.cancel"), answer(false)),
+        yes("extensions.remove")
+      );
+    } else if (content.state === "failed") {
+      title = MB.t("extensions.failed");
+      body.appendChild(el("p", "note", MB.t("extensions.error." + content.error)));
+      actions.appendChild(button("btn", MB.t("extensions.close"), close));
+    } else {
+      title = content.state === "adding" ? MB.t("extensions.adding", { name: name }) : MB.t("extensions.loading");
+      if (content.state !== "adding") actions.appendChild(button("btn", MB.t("extensions.cancel"), answer(false)));
+    }
+
+    panel.appendChild(head(glyph, title, [iconButton("close", "overlay.close", close)]));
+    if (content.state === "added" && content.restart) {
+      panel.append(restartNote(content), pinLine(content));
+      return;
+    }
+    if (actions.childNodes.length) body.appendChild(actions);
+    if (body.childNodes.length) panel.appendChild(body);
+    if (content.state === "added") panel.appendChild(pinLine(content));
+  }
+
+  // ------------------------------------------------------------------
   // Rendering
   // ------------------------------------------------------------------
 
@@ -1416,6 +1605,8 @@
     timeMachine: { render: renderTimeMachine, fade: true },
     workspaces: { render: renderWorkspaces, fade: true },
     webApps: { render: renderWebApps, fade: true },
+    extensions: { render: renderExtensions, fade: true },
+    extensionAdd: { render: renderExtensionAdd, fade: true },
   };
 
   // ------------------------------------------------------------------
@@ -1691,7 +1882,7 @@
   document.addEventListener("visibilitychange", refocus);
 
   // Popovers close when they lose focus (a click anywhere else).
-  var CLOSE_ON_BLUR = ["bookmark", "shield", "downloads", "tabSearch", "contextMenu", "passwordAutofill", "timeMachine", "workspaces", "webApps"];
+  var CLOSE_ON_BLUR = ["bookmark", "shield", "downloads", "tabSearch", "contextMenu", "passwordAutofill", "timeMachine", "workspaces", "webApps", "extensions"];
 
   window.addEventListener("blur", function () {
     if (!current || CLOSE_ON_BLUR.indexOf(current.panel) < 0) return;
@@ -1725,10 +1916,12 @@
         return true;
       }
     }
-    if (current.panel === "passwordAutofill" && step && rows.length) {
-      var at = rows.indexOf(document.activeElement);
-      rows[at < 0 ? (step > 0 ? 0 : rows.length - 1) : (at + step + rows.length) % rows.length].focus();
-      return true;
+    if ((current.panel === "passwordAutofill" || current.panel === "extensions") && step) {
+      // One that does nothing takes no focus: the keys would stay there.
+      var open = rows.filter(function (row) { return !row.disabled; });
+      var at = open.indexOf(document.activeElement);
+      if (open.length) open[at < 0 ? (step > 0 ? 0 : open.length - 1) : (at + step + open.length) % open.length].focus();
+      return open.length > 0;
     }
     if (current.panel === "downloads" && e.key === "Escape" && refs.strips.some(function (s) { return !s.node.hidden; })) {
       toggleStrip(null);

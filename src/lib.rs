@@ -16,6 +16,7 @@ pub mod dialogs;
 pub mod downloads;
 pub mod drawer;
 pub mod energy;
+pub mod extensions;
 pub mod favicons;
 pub mod filter_lists;
 pub mod fullscreen;

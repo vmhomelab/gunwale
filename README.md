@@ -27,6 +27,7 @@ Gunwale is an open-source desktop browser written in Rust (`tao` + `wry`, editio
 - **Links behind the page & their address in a corner:** middle click, `Ctrl`+click and *Open link in new tab* load in the background on the three systems (`Shift` brings the tab to the front), and the address of the link under the pointer shows in a corner, with the host never cut.
 - **Workspaces and sites as apps (`src/workspaces.rs`, `src/webapps.rs`):** save the tabs and groups of a window under a name and open them later, asleep until you click them; and on Windows, *Install site as app…* gives a site a window of its own with shortcuts on the desktop and in the Start menu. Nothing runs while they are closed.
 - **Encrypted local vault & smart login popup (`src/vault.rs`, `src/autofill.rs`):** lazy AES-256-GCM vault (key sealed with DPAPI on Windows, kept in the system keyring on Linux, or in a `0600` file on macOS and where there is no keyring) for passwords, payment methods (never stores CVV), addresses, and documents, paired with a top-right save/update and 1-click autofill popup reusing the shared `overlay` view. Strict origin matching never downgrades HTTPS to HTTP; disabled in Private Browsing; CSV import/export and dedicated `gunwale://passwords`.
+- **Extensions on Windows (`src/extensions/`):** install from the Chrome Web Store (its own button works) or Microsoft Edge Add-ons, from a `.crx` or `.zip` file, or from a folder; Manifest V3, and V2 for as long as WebView2 runs it, so the full uBlock Origin works too. Everything around the engine is Rust: signature and SHA-256 checks, unpacking, a question that says what the extension may do, a button for them in the toolbar where each one can be pinned, popups, page menu entries, daily updates that ask again when a version wants more. Extensions never reach the browser's own pages, and without one nothing is loaded and memory stays the same.
 - **In-app uninstaller (`src/uninstaller.rs`):** remove Gunwale right from Settings with an explicit choice between **Keep my data** and **Delete all personal data** (Windows NSIS `/REMOVE_DATA=0|1` or detached cleanup helper for portable/Unix). A copy in your own folder installs, updates and uninstalls on Windows without administrator rights.
 
 ## Table of contents
@@ -378,7 +379,7 @@ The memory comes from the graphics driver, which now loads only for pages that d
 - **Multi-profile Migration v3 (`src/migration.rs`):** auto-detects profiles from Chrome, Edge, Brave, Opera/GX, Vivaldi, Chromium, Arc (Windows), Firefox, LibreWolf, Waterfox, and Zen; scans preview counts; reads temporary read-only copies; preserves nested bookmark folders (`bookmark_folders`), history range (`days30`/`days90`/`all`), Top Sites, and search engines (`Web Data`) with one-click Undo (`import_batch_id`), plus Netscape HTML and JSON backup/restore.
 - **Site Scripts & Styles (`src/userscripts.rs`):** per-domain Custom CSS and isolated JS rules with zero access to browser IPC or tokens and zero RAM cost when empty. It is not Tampermonkey: the `==UserScript==` header (`@match`, `@require`, `@grant`) and the `GM_*` functions are not read, so a script from a script site works only if it doesn't need them.
 - **Automatic and one-click updates (`src/updater.rs`, `src/update_install.rs`):** checks GitHub Releases at each start (at most once a day with automatic updates off) using `ETag`/`304`, on the Harbor (Stable) or Open Sea (Beta) channel. **Update and restart** downloads the file for your system, checks its SHA-256, swaps it with a way back and restores tabs, groups and drafts. It works with the Windows installer and portable versions, the Linux AppImage, `.deb` and single binary, and the macOS app. No daemon, no scheduled task.
-- **Internal pages:** `gunwale://newtab`, `gunwale://welcome`, `gunwale://settings` (14 sections), `gunwale://passwords`, `gunwale://stats`, `gunwale://bookmarks`, `gunwale://history`, `gunwale://downloads`, `gunwale://timemachine`, `gunwale://about`, `gunwale://error`, and `gunwale://https-warning`.
+- **Internal pages:** `gunwale://newtab`, `gunwale://welcome`, `gunwale://settings` (14 sections, 15 on Windows), `gunwale://passwords`, `gunwale://stats`, `gunwale://bookmarks`, `gunwale://history`, `gunwale://downloads`, `gunwale://timemachine`, `gunwale://about`, `gunwale://error`, and `gunwale://https-warning`.
 
 ## Common questions
 
@@ -397,7 +398,7 @@ Up to `1.0-b7.1` that came in every private window and with the *Strict* privacy
 The ad blocker takes them out since `1.0-b8` (tried on Windows), whatever the size of its lists, while *Ads* is on in `Settings → Privacy & security`. YouTube changes how it sends them now and then. New lists don't help with that, a new version of Gunwale does: if you have the newest one and the ads stay, [tell us](https://github.com/Hansolox80/gunwale/issues) the address of the video.
 
 **Can I install extensions, such as an ad blocker?**
-No. On the websites of the Chrome Web Store and of Edge Add-ons, the button that installs one does nothing here. The ad blocker is built in, and `Settings → Site scripts & styles` runs small scripts and styles of your own.
+On Windows, yes. On the page of an extension in the Chrome Web Store or in Microsoft Edge Add-ons, choose *Add to Gunwale* in the address bar (the button of the Chrome Web Store works too). Gunwale shows what the extension may do and asks first. The first one needs a restart of the browser. The puzzle piece in the toolbar has them all: click one to use it, and pin the ones that you want next to it. `Settings → Extensions` turns them on and off, and adds one from a link, a file or a folder. An ad blocker is built in, so you don't need an extension for that. Some extensions need what only Chrome has: see [known limitations](#known-limitations). On Linux and macOS the engine runs none of them; there, as on Windows, `Settings → Site scripts & styles` runs small scripts and styles of your own.
 
 **A download asks *Keep* or *Discard*.**
 That happens only with *Warn about dangerous sites and downloads* on: Microsoft SmartScreen doesn't know the file. Keep it if you trust where it comes from.
@@ -469,6 +470,7 @@ All global shortcuts work even while a website has focus, and can be changed in 
 | Workspaces (created with the first one) | `workspaces.json` | `~/.config/gunwale/workspaces.json` |
 | Installed sites (created with the first one) | `apps.json` | `~/.config/gunwale/apps.json` |
 | Site scripts & styles (created only if used) | `userscripts.json` | `~/.config/gunwale/userscripts.json` |
+| Extensions (Windows, created only if used) | `extensions.json`, and their files in `extensions\` next to the database | – |
 | History, bookmarks, folders, downloads, zoom, favicons, local stats | `storage.sqlite3` | `~/.local/share/gunwale/storage.sqlite3` |
 | Time Machine: saved pages and sessions (created with the first one) | `timemachine.sqlite3` | `~/.local/share/gunwale/timemachine.sqlite3` |
 | Encrypted vault (created only when used) | `vault` table / key | OS DPAPI (Windows), system keyring (Linux), or `0600` key file (macOS, Linux without a keyring) |
@@ -486,7 +488,8 @@ Private windows use a temporary folder and never touch the files above. It is de
 
 - Privileged commands (tabs, navigation, privacy, downloader, migration, vault, stats, uninstaller, updater, private windows) are accepted only from the top bar, the shared overlay, or internal pages with narrow per-page capability grants (`src/ipc.rs`).
 - Every IPC sender identity is assigned by Rust at view creation time — never claimed by the page.
-- Websites and userscripts can never invoke privileged IPC commands; websites may only say that Escape was pressed (and send token-verified login events) through a closure-scoped per-tab secret token.
+- Websites and userscripts can never invoke privileged IPC commands; websites may only say that Escape was pressed (and send token-verified login events, and the use of the install button on the Chrome Web Store) through a closure-scoped per-tab secret token.
+- Extensions run in the engine profile of the websites. The top bar, the settings and the password list live in another one, which the engine keeps apart from every extension, also from one with the `debugger` permission (`tests/extensions_engine.rs`). A package from a store must have the SHA-256 that the store names, the id that was asked for and the signature of its developer, and nothing is installed before you agree. An update that may do more than the version before waits until you agree. Private windows never have extensions.
 - Internal pages are served with a strict CSP (`script-src 'self'`, `frame-ancestors 'none'`).
 
 ## Project layout
@@ -526,12 +529,13 @@ src/
   owner_only.rs        Profile folders and files only the user can open (0700 / 0600)
   loads.rs             Which page load of a tab is current (failures of replaced loads are dropped)
   userscripts.rs       Per-domain Custom CSS & isolated JS rules
+  extensions/          Extensions (Windows): package format and signature, ZIP reader, manifest, stores, updates, compat.js
   storage.rs           SQLite WAL (schema v5, cache_size=-256, mmap_size=0)
   tabs.rs, memory.rs, navigation.rs, webview.rs, protocol.rs, ipc.rs, i18n.rs
   favicons.rs, downloads.rs, zoom.rs, page_scripts.rs, wallpaper.rs, pictures.rs
   platform/            Windows (WebView2/DWM), Linux (WebKitGTK), macOS (WKWebView)
 ui/
-  locales/             en, pt-BR, fr & ru (1,753 keys, exact parity tested)
+  locales/             en, pt-BR, fr & ru (1,850 keys, exact parity tested)
   shared/              tokens.css, motion.css, common.js, newtab.js
   chrome/              Frameless top bar, vertical sidebar, Tab Groups, Split View, clean NTP
   overlay/             Shared overlay: popovers, 368px Downloads popover, native context menus, login popups
@@ -554,6 +558,7 @@ cargo test
 - **macOS & Linux verification:** macOS (`WKContentRuleListStore`) and Linux (`UserContentFilterStore`, `HardwareAccelerationPolicy::OnDemand`) builds pass cross-target `cargo clippy --all-targets -- -D warnings`, but interactive benchmarks and cold-start timings still need verification on physical macOS and Linux hardware (Linux was only measured on a virtual machine without a graphics card).
 - **WebView2 baseline floor:** on modern Windows, WebView2's multi-process baseline (about `95 MB` of RAM with a New Tab while it is used, and about `155 MB` of private bytes at any time) dominates the total even while the Rust browser process stays at about `7 MB` idle (`8 MB` with 10 active tabs).
 - **Plain `window.open(url)`:** opens in a new tab and drops `window.opener`; sized sign-in popups keep `window.opener`.
+- **Extensions:** only on Windows, because WebKit runs none that are made for Chromium. The first one needs a restart of the browser. WebView2 has no switch for `userScripts`, so Tampermonkey and Violentmonkey for Manifest V3 install but run no scripts (`Settings → Site scripts & styles` does). Keyboard shortcuts, side panels, number badges and new tab pages of extensions don't work. An extension that relies on `activeTab` asks once for each site, when it first works with a page there. An extension uses memory of its own while a website is open: with one page, uBlock Origin Lite took about 30 MB more and the full uBlock Origin about 63 MB, which the built-in blocker does not.
 
 ## Versioning & roadmap
 

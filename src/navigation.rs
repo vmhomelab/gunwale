@@ -211,7 +211,15 @@ pub fn can_open(url: &str) -> bool {
         || is("http:")
         || is("https:")
         || is("file:")
+        // Only the browser itself opens these: `is_refused` keeps what is typed away.
+        || (crate::platform::EXTENSIONS && crate::extensions::id_in_url(url).is_some())
         || (is(PROTOCOL_SCHEME) && url[PROTOCOL_SCHEME.len()..].starts_with(':'))
+}
+
+/// Whether a tab of a saved session comes back: with an address that a person can type, or with a page
+/// of an extension, which nobody can.
+pub fn can_reopen(url: &str) -> bool {
+    normalize_url(url).is_some() || (crate::platform::EXTENSIONS && crate::extensions::id_in_url(url).is_some())
 }
 
 /// Whether a site may open a window of its own at this address: a website, or an empty page that it
@@ -889,6 +897,18 @@ mod tests {
         assert_eq!(whole_address(shown, &long), long);
         assert_eq!(whole_address("https://b.example/", &long), "https://b.example/");
         assert_eq!(whole_address("https://a.example/", "https://a.example/page"), "https://a.example/");
+    }
+
+    #[test]
+    fn a_page_of_an_extension_comes_back_and_can_not_be_typed() {
+        let page = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/options.html?a=1#b";
+        assert_eq!(can_reopen(page), crate::platform::EXTENSIONS);
+        assert_eq!(normalize_url(page), None);
+        assert!(!matches!(resolve_input(page, &Search::default()), Some(OmniboxTarget::Url(_))));
+        assert!(can_reopen("https://a.test/") && can_reopen("about:blank"));
+        for bad in ["chrome-extension://short/x.html", "chrome://settings", "javascript:x", "", "two words"] {
+            assert!(!can_reopen(bad), "{bad}");
+        }
     }
 
     #[test]
