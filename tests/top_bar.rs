@@ -646,6 +646,35 @@ const STRIP: &str = r#"
 "#;
 
 #[test]
+fn extensions_have_their_button_and_the_pinned_ones_have_one_each() {
+    run(r#"
+        var button = document.getElementById("extensions"), pinned = document.getElementById("pinned-extensions");
+        show(1, "https://a.example/");
+        same(button.hidden, true, "a system or a window without extensions");
+        show(1, "https://a.example/", { extensions: true });
+        same(button.hidden, false, "it is there before the first extension");
+        show(1, "https://a.example/", { extensions: true, appearance: { toolbarButtons: { extensions: false } } });
+        same(button.hidden, true, "the person took it away");
+
+        mb.setExtensions([{ id: "a", name: "Notes", icon: "data:image/png;base64,AAAA" }, { id: "b", name: "Block", icon: "https://b.example/i.png" }]);
+        same(pinned.hidden, false, "the pinned ones don't go with it");
+        same(pinned.children.map(function (b) { return b.title; }), ["Notes", "Block"], "each says its name");
+        same(pinned.children.map(function (b) { return b.children[0].tagName; }), ["IMG", "SPAN"], "only a picture of ours is loaded");
+
+        fire(pinned.children[1], "click");
+        same(messages("runExtension"), [{ cmd: "runExtension", id: "b", x: 100, y: 30 }], "its popup opens under it");
+        fire(pinned.children[0], "contextmenu", { clientX: 5, clientY: 6 });
+        same(messages("extensionContextMenu"), [{ cmd: "extensionContextMenu", id: "a", x: 5, y: 6 }], "it has a menu of its own");
+        same(messages("toolbarContextMenu").length, 0, "and not the one of the bar too");
+
+        show(1, "https://a.example/", { extensions: true, extensionPopup: "b" });
+        same(pinned.children.map(function (b) { return b.classList.contains("panel-open"); }), [false, true], "the one whose popup is open");
+        mb.setExtensions([]);
+        same([pinned.hidden, pinned.children.length], [true, 0], "none is left");
+    "#);
+}
+
+#[test]
 fn the_wheel_goes_to_the_next_tab_only_when_chosen() {
     run(&format!(
         r#"{STRIP}

@@ -40,6 +40,9 @@
     star: $("star"),
     tabSearch: $("tab-search"),
     downloads: $("downloads"),
+    extensions: $("extensions"),
+    pinnedExtensions: $("pinned-extensions"),
+    addExtension: $("add-extension"),
     ring: document.querySelector("#downloads .ring-fill"),
     bookmarksBar: $("bookmarks-bar"),
     statusPills: $("status-pills"),
@@ -76,6 +79,7 @@
     downloads: els.downloads,
     tabSearch: els.tabSearch,
     timeMachine: els.timeMachine,
+    extensions: els.extensions,
   };
 
   // The system draws tooltips above everything, so while a popover, a menu or the tab card is
@@ -625,6 +629,50 @@
   }
 
   // ------------------------------------------------------------------
+  // Extensions that the person pinned
+  // ------------------------------------------------------------------
+
+  var pinnedButtons = [];
+
+  function setExtensions(list) {
+    els.pinnedExtensions.replaceChildren();
+    pinnedButtons = list.map(function (item) {
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "icon-btn";
+      btn.dataset.id = item.id;
+      btn.setAttribute("aria-label", item.name);
+      setTip(btn, item.name);
+      if (item.icon && item.icon.indexOf("data:image/png;base64,") === 0) {
+        var img = document.createElement("img");
+        img.alt = "";
+        img.draggable = false;
+        img.src = item.icon;
+        btn.appendChild(img);
+      } else {
+        var letter = document.createElement("span");
+        letter.className = "mono";
+        letter.textContent = MB.monogram(item.name, "");
+        btn.appendChild(letter);
+      }
+      // As the buttons of the panels: the press alone moves no focus.
+      btn.addEventListener("mousedown", function (e) { if (e.button === 0) e.preventDefault(); });
+      btn.addEventListener("click", function () {
+        var r = btn.getBoundingClientRect();
+        MB.send({ cmd: "runExtension", id: item.id, x: r.right, y: r.bottom });
+      });
+      btn.addEventListener("contextmenu", function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        MB.send({ cmd: "extensionContextMenu", id: item.id, x: e.clientX, y: e.clientY });
+      });
+      els.pinnedExtensions.appendChild(btn);
+      return btn;
+    });
+    els.pinnedExtensions.hidden = !list.length;
+  }
+
+  // ------------------------------------------------------------------
   // Toolbar
   // ------------------------------------------------------------------
 
@@ -659,6 +707,9 @@
     els.tabSearch.hidden = !showTabSearch;
     els.newPrivate.hidden = !showPrivate;
     els.statsBtn.hidden = !showStatsBtn;
+    els.extensions.hidden = !state.extensions || tb.extensions === false;
+    els.addExtension.hidden = !state.offersExtension;
+    pinnedButtons.forEach(function (btn) { btn.classList.toggle("panel-open", btn.dataset.id === state.extensionPopup); });
     els.sidebarToggle.hidden = !(tb.sidebar || isSidebarLayout(a.layout));
     els.bookmarksBtn.hidden = !tb.bookmarks;
     els.capture.hidden = !tb.capture;
@@ -1461,6 +1512,7 @@
   els.settings.addEventListener("click", function () { MB.send({ cmd: "openSettings" }); });
   els.sleep.addEventListener("click", function () { MB.send({ cmd: "sleepInactiveTabs" }); });
   els.zoom.addEventListener("click", function () { MB.send({ cmd: "zoomReset" }); });
+  els.addExtension.addEventListener("click", function () { MB.send({ cmd: "addExtension" }); });
   els.updateOpen.addEventListener("click", function () { MB.send({ cmd: "showUpdate" }); });
   els.updateNow.addEventListener("click", function () { MB.send({ cmd: "restartForUpdate" }); });
   els.updateLater.addEventListener("click", function () { MB.send({ cmd: "updateLater" }); });
@@ -1746,6 +1798,7 @@
     "time-machine": "timeMachine",
     "zoom": "zoom",
     "tab-search": "tabSearch",
+    "extensions": "extensions",
     "home": "home",
     "shield": "shield",
     "star": "star",
@@ -1849,6 +1902,7 @@
       els.address.blur();
     },
     // The answer for the text `asked`. `found` is the address to complete in the bar, if any: { text, url }.
+    setExtensions: setExtensions,
     setSuggestions: function (items, found, asked) {
       if (!hasKeyboard()) {
         closeSuggestions();

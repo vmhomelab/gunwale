@@ -259,6 +259,33 @@ body {
   color: var(--accent);
 }
 
+/* Extensions that the person wants in sight. What doesn't fit goes to a second line, out of sight:
+   the list behind the button next to it has them all. */
+#pinned-extensions {
+  height: var(--ctl-h);
+  max-width: min(30vw, 320px);
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 2px;
+  overflow: hidden;
+}
+
+#pinned-extensions[hidden] {
+  display: none;
+}
+
+#pinned-extensions img {
+  width: 18px;
+  height: 18px;
+  object-fit: contain;
+}
+
+#pinned-extensions .mono {
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
+}
+
 /* The number of open tabs, in a small frame like a tab. */
 #tab-count span {
   min-width: 18px;
@@ -1162,6 +1189,13 @@ button.pill:hover {
   margin-left: -4px;
 }
 
+/* One that says what it does: the page is about something that can be added. */
+.omni-action {
+  padding: 0 8px;
+  color: var(--accent-text, var(--accent));
+  white-space: nowrap;
+}
+
 #shield.paused {
   color: var(--text-tertiary);
 }
@@ -1356,6 +1390,7 @@ button.pill:hover {
 :root[data-layout="compact"] #sleep-indicator { order: 10; }
 :root[data-layout="compact"] :is(#tab-count, #tab-search, #bookmarks-btn, #split-btn, #capture, #time-machine) { order: 11; }
 :root[data-layout="compact"] #downloads { order: 12; }
+:root[data-layout="compact"] :is(#pinned-extensions, #extensions) { order: 12; }
 :root[data-layout="compact"] #new-private { order: 13; }
 :root[data-layout="compact"] #stats-btn { order: 15; }
 :root[data-layout="compact"] #settings { order: 16; }
@@ -1968,7 +2003,7 @@ button.pill:hover {
    gives way is reachable elsewhere: shortcuts, Settings and the New Tab menu. */
 
 @media (max-width: 1160px) {
-  :root[data-layout="compact"] :is(#stats-btn, #new-private, #energy-indicator, #sleep-indicator, #tab-count, #bookmarks-btn, #split-btn, #capture, #time-machine) {
+  :root[data-layout="compact"] :is(#stats-btn, #new-private, #energy-indicator, #sleep-indicator, #tab-count, #bookmarks-btn, #split-btn, #capture, #time-machine, #pinned-extensions) {
     display: none;
   }
 }
@@ -1985,6 +2020,7 @@ button.pill:hover {
 
 @media (max-width: 800px) {
   :root[data-layout="compact"] :is(#forward, #tab-search, #shield, #split-swap, #downloads:not(.active)),
+  #pinned-extensions,
   #tab-count,
   #bookmarks-btn,
   #split-btn,

@@ -54,6 +54,7 @@ published after the fix is out, with credit to you unless you prefer none. There
 | Private windows | History, cookies, downloads or passwords that stay on the disk after the window closed, or that cross to the normal profile |
 | Updates | A file that is installed without matching `SHA256SUMS.txt`, a downgrade, a way to replace the update while it waits |
 | Local vault | Passwords, cards or documents that can be read without the key of the system (DPAPI on Windows, Secret Service on Linux), or that a wrong site gets from autofill |
+| Extensions (Windows) | One that sees, opens or changes a page of the browser itself, that is added without the question to the person, or that comes from a store without the right checksum and signature |
 | Ad and tracker blocker | A filter list or a page that runs code, stops the browser or reads files |
 | Installers and packages | More rights than needed, files or keys that another user can change, the MSIX package of the Microsoft Store |
 

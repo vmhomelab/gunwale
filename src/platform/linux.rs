@@ -1576,6 +1576,7 @@ impl Engine {
                     .and_then(|text| text.get::<String>())
                     .filter(|text| !text.trim().is_empty()),
                 is_editable: hit.context_is_editable(),
+                extensions: Vec::new(),
             }));
             true
         });

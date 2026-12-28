@@ -512,6 +512,8 @@ pub struct ToolbarButtons {
     /// The zoom level in the address bar, while it isn't the usual one.
     pub zoom: bool,
     pub time_machine: bool,
+    /// Windows.
+    pub extensions: bool,
     pub order: Vec<String>,
 }
 
@@ -536,6 +538,7 @@ impl Default for ToolbarButtons {
             tab_count: false,
             zoom: true,
             time_machine: true,
+            extensions: true,
             order: default_toolbar_order(),
         }
     }
@@ -1366,6 +1369,8 @@ impl Config {
             smart_screen: self.privacy.smart_screen,
             capture_videos: self.performance.capture_videos,
             share_sites: self.performance.share_sites,
+            // Known once the list of extensions is read.
+            extensions: false,
         }
     }
 
@@ -1664,6 +1669,10 @@ impl Paths {
     /// The pictures of their shortcuts.
     pub fn app_icons_dir(&self) -> PathBuf {
         self.data_dir.join("app-icons")
+    }
+
+    pub fn extensions_file(&self) -> PathBuf {
+        self.config_dir.join(crate::extensions::EXTENSIONS_FILE)
     }
 
     pub fn notes_file(&self) -> PathBuf {

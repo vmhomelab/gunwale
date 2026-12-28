@@ -120,6 +120,11 @@ objc2-app-kit = { version = "0.3", features = ["NSGraphicsContext"] }
 name = "engine"
 harness = false
 
+[[test]]
+# The same, for extensions on Windows.
+name = "extensions_engine"
+harness = false
+
 [profile.release]
 opt-level = "z"
 lto = "fat"

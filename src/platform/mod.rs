@@ -112,6 +112,8 @@ mod windows_drag;
 #[cfg(target_os = "windows")]
 mod windows_edge;
 #[cfg(target_os = "windows")]
+mod windows_extensions;
+#[cfg(target_os = "windows")]
 pub use windows::*;
 #[cfg(target_os = "windows")]
 pub use windows_downloads::{
@@ -123,6 +125,8 @@ pub use windows_drag::{
 };
 #[cfg(target_os = "windows")]
 pub use windows_edge::DrawerEdge;
+#[cfg(target_os = "windows")]
+pub use windows_extensions::*;
 #[cfg(target_os = "windows")]
 mod windows_shortcuts;
 #[cfg(target_os = "windows")]
@@ -378,6 +382,42 @@ const OWN_WORLD: &str = "time-machine";
 /// call it.
 pub type MemoryDone = Box<dyn FnOnce(Option<crate::memory::PageMemory>) + Send>;
 
+/// WebKit runs no extensions made for Chromium, so nothing offers them on these systems.
+#[cfg(not(target_os = "windows"))]
+mod no_extensions {
+    use crate::extensions::EngineStep;
+
+    pub const EXTENSIONS: bool = false;
+
+    pub fn list_extensions(_view: &wry::WebView, done: impl FnOnce(Option<Vec<(String, bool)>>) + 'static) {
+        done(None);
+    }
+
+    pub fn change_extension(_view: &wry::WebView, _step: EngineStep, done: impl FnOnce(bool) + 'static) {
+        done(false);
+    }
+
+    pub fn attach_extension_popup(_view: &wry::WebView, _left: impl Fn() + 'static, _closed: impl Fn() + 'static) {}
+
+    pub fn is_asking(_window: &tao::window::Window) -> bool {
+        false
+    }
+
+    pub fn run_extension_item(_command: i32) -> bool {
+        false
+    }
+
+    pub fn pick_extension_file(_window: &tao::window::Window, _kind: &str) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    pub fn verify_rsa_sha256(_key: &[u8], _digest: &[u8; 32], _signature: &[u8]) -> bool {
+        false
+    }
+}
+#[cfg(not(target_os = "windows"))]
+pub use no_extensions::*;
+
 /// What the engine reads only when it starts: a change waits for the next start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EngineSwitches {
@@ -388,6 +428,9 @@ pub struct EngineSwitches {
     pub capture_videos: bool,
     /// Windows: the tabs of a site share one process.
     pub share_sites: bool,
+    /// Windows: the engine runs extensions, and our own pages get a profile without them. Off as
+    /// long as there is no extension.
+    pub extensions: bool,
 }
 
 /// Options that affect how a web view is created.
@@ -396,6 +439,8 @@ pub struct EngineOptions {
     pub switches: EngineSwitches,
     /// True for the top bar and overlay web views (our own UI).
     pub is_chrome: bool,
+    /// True for all our own pages, also the ones in tabs. No extension may reach them.
+    pub is_internal: bool,
     /// True for isolated Private Browsing windows.
     pub is_private: bool,
     /// What pages are told about light and dark.
@@ -454,6 +499,28 @@ pub struct WebContextMenuInfo {
     pub can_copy_image: bool,
     pub selection_text: Option<String>,
     pub is_editable: bool,
+    /// What extensions add to the menu, one entry each.
+    pub extensions: Vec<ExtensionMenuItem>,
+}
+
+impl ExtensionMenuItem {
+    /// The numbers of this entry and of the ones under it.
+    pub fn commands(&self) -> Vec<i32> {
+        let own = self.children.is_empty().then_some(self.command);
+        own.into_iter().chain(self.children.iter().flat_map(Self::commands)).collect()
+    }
+}
+
+/// An entry of an extension in the menu of a page.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ExtensionMenuItem {
+    pub label: String,
+    /// The number of the command, for [`run_extension_item`]. It is good while that menu is open.
+    pub command: i32,
+    pub enabled: bool,
+    /// Whether a choice is on, for an entry that is one.
+    pub checked: Option<bool>,
+    pub children: Vec<ExtensionMenuItem>,
 }
 
 /// How the person clicked on a link to get it in a tab of its own: with the middle button, or with
@@ -515,6 +582,14 @@ pub enum TabSignal {
     OpenLink {
         url: String,
         click: LinkClick,
+    },
+    /// The page `source`, or an extension at work behind it, wants a tab with an address of an
+    /// extension.
+    OpenExtensionPage {
+        url: String,
+        source: String,
+        /// The engine saw a click or a key before it.
+        by_person: bool,
     },
     /// The page opened a small window of its own (a sign-in).
     PopupOpened,

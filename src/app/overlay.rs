@@ -36,6 +36,7 @@ const HOVER_CARD_WIDTH: f64 = 280.0;
 const CONTEXT_MENU_WIDTH: f64 = 280.0;
 const PASSWORD_POPUP_WIDTH: f64 = 330.0;
 const TIME_MACHINE_WIDTH: f64 = 320.0;
+const EXTENSION_ADD_WIDTH: f64 = 360.0;
 const MARGIN: f64 = 8.0;
 /// A popover closed this recently by losing focus counts as "toggled off".
 const REOPEN_GUARD: Duration = Duration::from_millis(300);
@@ -58,12 +59,19 @@ pub(super) enum PanelKind {
     TimeMachine,
     Workspaces,
     WebApps,
+    /// The extensions that are on.
+    Extensions,
+    /// What an extension may do, before it is added.
+    ExtensionAdd,
 }
 
 impl PanelKind {
     /// Its button in the top bar shows that it is open.
     fn has_button(self) -> bool {
-        matches!(self, Self::Downloads | Self::Shield | Self::TabSearch | Self::Bookmark | Self::TimeMachine)
+        matches!(
+            self,
+            Self::Downloads | Self::Shield | Self::TabSearch | Self::Bookmark | Self::TimeMachine | Self::Extensions
+        )
     }
 }
 
@@ -155,6 +163,7 @@ fn panel_width(panel: Panel) -> f64 {
         Panel::HoverCard => HOVER_CARD_WIDTH,
         Panel::PasswordAutofill => PASSWORD_POPUP_WIDTH,
         Panel::TimeMachine => TIME_MACHINE_WIDTH,
+        Panel::Extensions => 300.0,
     }
 }
 
@@ -194,8 +203,10 @@ impl Browser {
         if prev_kind != Some(kind) {
             // Hide the previous panel until the new one reports its size.
             self.views.hide_overlay();
-            if prev_kind == Some(PanelKind::ContextMenu) {
-                platform::close_page_menu();
+            match prev_kind {
+                Some(PanelKind::ContextMenu) => platform::close_page_menu(),
+                Some(PanelKind::ExtensionAdd) => self.drop_review(),
+                _ => {}
             }
         }
         self.overlay.first_list = None;
@@ -376,6 +387,11 @@ impl Browser {
         );
     }
 
+    pub(super) fn show_extension_review(&mut self, content: serde_json::Value) {
+        let anchor = self.top_right_anchor(EXTENSION_ADD_WIDTH);
+        self.show_panel(PanelKind::ExtensionAdd, anchor, content);
+    }
+
     pub(super) fn close_overlay_from_ipc(&mut self, focus: bool) {
         if self.overlay.should_ignore_close(focus, Instant::now()) {
             return;
@@ -438,9 +454,14 @@ impl Browser {
                 self.overlay.tab_search_query.clear();
                 self.chrome_dirty = true;
             }
-            PanelKind::Downloads | PanelKind::Shield | PanelKind::Bookmark | PanelKind::TimeMachine => {
+            PanelKind::Downloads
+            | PanelKind::Shield
+            | PanelKind::Bookmark
+            | PanelKind::TimeMachine
+            | PanelKind::Extensions => {
                 self.chrome_dirty = true;
             }
+            PanelKind::ExtensionAdd => self.drop_review(),
             PanelKind::ContextMenu => platform::close_page_menu(),
             _ => {}
         }
@@ -560,7 +581,14 @@ impl Browser {
             Panel::HoverCard => PanelKind::HoverCard,
             Panel::PasswordAutofill => PanelKind::PasswordAutofill,
             Panel::TimeMachine => PanelKind::TimeMachine,
+            Panel::Extensions => PanelKind::Extensions,
         };
+        if kind == PanelKind::Extensions {
+            if !self.shows_extensions() {
+                return;
+            }
+            self.set_extension_corner(x, y);
+        }
         // A second click on the same button closes it.
         if self.overlay.panel == Some(kind) && self.views.overlay_visible() {
             self.hide_overlay();
@@ -632,6 +660,9 @@ impl Browser {
         }
         if kind == PanelKind::TimeMachine {
             return self.panel_state();
+        }
+        if kind == PanelKind::Extensions {
+            return Some(self.extensions_content());
         }
         let appearance = self.appearance_payload();
         if kind == PanelKind::Downloads {
@@ -714,6 +745,8 @@ impl Browser {
             | PanelKind::PasswordPrompt
             | PanelKind::PasswordAutofill
             | PanelKind::CloseQuestion
+            | PanelKind::Extensions
+            | PanelKind::ExtensionAdd
             | PanelKind::TimeMachine
             | PanelKind::Workspaces
             | PanelKind::WebApps => return None,

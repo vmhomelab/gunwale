@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, HashSet};
 
 use gunwale::adblock::{self, ContentFilter, ResourceType, RuleEngine};
 use gunwale::config::{Config, KeywordEngine, Search, Session, read_config};
+use gunwale::extensions::zip::Archive;
+use gunwale::extensions::{self, ExtensionStore, crx, manifest};
 use gunwale::ipc::{self, Capability};
 use gunwale::vault::{PasswordEntry, Vault};
 use gunwale::{
@@ -74,6 +76,7 @@ const PIECES: &[&str] = &[
     ".tar.gz", ".exe", "con", "NUL", "[ZoneTransfer]", "- ", "# ", "## ", "**", "<!-- pt-BR", "-->", "url,username,password\n", "=1+1", "utm_source=",
     "fbclid=", "url=", "q=", "%s", "null", "true", "-1", "1e999", "0", "settings", "history", "error", "newtab", "image/svg+xml", ";base64,", "<svg",
     "<script>", " onload=", "</svg>", "rel=\"icon\"", "v1.0.0-beta.8", "1.0.0", ".git", "?key=", "\u{2028}", "ＡＢＣ", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "chrome-extension://", "chromewebstore.google.com/detail/", "x=id%3D", "gunwale.settings/",
 ];
 
 fn many(seed: u64, times: usize, mut check: impl FnMut(&mut Random)) {
@@ -244,6 +247,67 @@ fn pictures_of_sites() {
         if let Some(clean) = favicons::sanitize_svg(format!("<svg>{text}</svg>").as_bytes()) {
             let clean = String::from_utf8_lossy(&clean).to_ascii_lowercase();
             assert!(!clean.contains("<script") && !clean.contains(" onload="), "{text:?}: {clean}");
+        }
+    });
+}
+
+/// The package of an extension comes from a store or from anywhere, and a store page names it.
+#[test]
+fn packages_of_extensions() {
+    let manifest = br#"{"manifest_version":3,"name":"__MSG_a__","version":"1.0","permissions":["tabs"],"key":"AAAA"}"#;
+    let number = |n: usize| (n as u32).to_le_bytes();
+    let sizes = [[0; 4], number(manifest.len()), number(manifest.len()), [13, 0, 0, 0]].concat();
+    let local = [b"PK\0\0\0\0\0\0\0\0\0", &sizes[..], b"manifest.json", manifest].concat();
+    let entry = [b"PK\0\0\0\0\0\0\0\0\0\0", &sizes[..], &[0; 14], b"manifest.json"].concat();
+    let end = [&b"PK\0\0\0\0\0\0"[..], &number(entry.len()), &number(local.len()), &[0; 2]].concat();
+    let zip = [local, entry, end].concat();
+    assert!(Archive::open(&zip).unwrap().files().all(|(_, data)| data.unwrap() == manifest));
+
+    let field = |tag: &[u8], data: &[u8]| [tag, &[data.len() as u8], data].concat();
+    let proof = [field(&[10], b"key"), field(&[18], b"signature")].concat();
+    let id: Vec<u8> = crx::id_of_key(b"key").as_bytes().chunks(2).map(|p| (p[0] - b'a') << 4 | (p[1] - b'a')).collect();
+    let header = [field(&[18], &proof), field(&[130, 241, 4], &field(&[10], &id))].concat();
+    let package = [b"Cr24\0\0\0", &number(header.len())[..], &header, &zip].concat();
+    assert_eq!(crx::Package::open(&package).unwrap().archive, zip);
+
+    let folder = tempfile::tempdir().unwrap();
+    many(12, 4_000, |r| {
+        if let Some(package) = crx::Package::open(&r.damage(&package)) {
+            assert!(crx::is_id(&package.id));
+            package.digest();
+        }
+        if let Ok(archive) = Archive::open(&r.damage(&zip)) {
+            for (path, _) in archive.files() {
+                assert!(path.components().all(|part| matches!(part, std::path::Component::Normal(_))), "{path:?}");
+            }
+        }
+    });
+    many(13, 300, |r| {
+        std::fs::write(folder.path().join("manifest.json"), r.damage(manifest)).unwrap();
+        if let Ok(manifest) = manifest::load(folder.path()) {
+            manifest::details(folder.path(), &manifest, &r.text(3));
+        }
+    });
+    let store: ExtensionStore = serde_json::from_str(
+        r#"{"extensions":[{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","enabled":true,"mark":"b","compatFile":"c.js"}]}"#,
+    )
+    .unwrap();
+    many(14, 6_000, |r| {
+        let (text, other) = (r.text(9), r.text(9));
+        for item in [extensions::store_item(&text), extensions::parse_link(&text)].into_iter().flatten() {
+            assert!(crx::is_id(&item.id));
+        }
+        extensions::engine_request(&text);
+        extensions::site_pattern(&text);
+        extensions::install::read_versions(&format!("<app appid=\"{text}\"><updatecheck codebase=\"{other}\""));
+        let page = format!("chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/{text}");
+        let wanted = store.tab_to_open(&page, &other, true).map(|tab| tab.url);
+        assert!(wanted.is_none_or(|url| !protocol::is_internal(&url) && !url.contains(['?', '#'])), "{text:?}");
+        let marked = format!("chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/{}#b,1,{text}", extensions::GATE);
+        if let Some(tab) = store.tab_to_open(&marked, &other, false) {
+            let is_web = tab.url.starts_with("https://") || tab.url.starts_with("http://");
+            assert!(is_web || extensions::id_in_url(&tab.url).is_some(), "{text:?}");
+            assert!(!protocol::is_internal(&tab.url), "{text:?}");
         }
     });
 }

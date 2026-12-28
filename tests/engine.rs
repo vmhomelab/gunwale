@@ -212,6 +212,7 @@ fn main() {
     let options = EngineOptions {
         switches: gunwale::config::Config::default().engine_switches(),
         is_chrome: false,
+        is_internal: false,
         is_private: false,
         dark_pages: true,
         remember_forms: true,
