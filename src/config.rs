@@ -512,6 +512,8 @@ pub struct ToolbarButtons {
     /// The zoom level in the address bar, while it isn't the usual one.
     pub zoom: bool,
     pub time_machine: bool,
+    /// Windows.
+    pub extensions: bool,
     pub order: Vec<String>,
 }
 
@@ -536,6 +538,7 @@ impl Default for ToolbarButtons {
             tab_count: false,
             zoom: true,
             time_machine: true,
+            extensions: true,
             order: default_toolbar_order(),
         }
     }
@@ -1366,6 +1369,8 @@ impl Config {
             smart_screen: self.privacy.smart_screen,
             capture_videos: self.performance.capture_videos,
             share_sites: self.performance.share_sites,
+            // Known once the list of extensions is read.
+            extensions: false,
         }
     }
 
@@ -1545,6 +1550,21 @@ pub struct Session {
     /// The person asked for these tabs: they open whatever the start preference says.
     #[serde(skip)]
     pub wanted: bool,
+    /// The window is for a tab that comes from another one: it opens none itself.
+    #[serde(skip)]
+    pub arriving: bool,
+    /// Where it opens, when that isn't left to the system.
+    #[serde(skip)]
+    pub place: Option<WindowPlace>,
+}
+
+/// A place for a window, in physical pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowPlace {
+    /// Its upper left corner on the screen.
+    pub corner: (i32, i32),
+    /// Its whole size, when it isn't the usual one.
+    pub size: Option<(u32, u32)>,
 }
 
 /// Resolved on-disk locations.
@@ -1649,6 +1669,10 @@ impl Paths {
     /// The pictures of their shortcuts.
     pub fn app_icons_dir(&self) -> PathBuf {
         self.data_dir.join("app-icons")
+    }
+
+    pub fn extensions_file(&self) -> PathBuf {
+        self.config_dir.join(crate::extensions::EXTENSIONS_FILE)
     }
 
     pub fn notes_file(&self) -> PathBuf {
@@ -2542,6 +2566,8 @@ mod tests {
             workspace: Some("Work".into()),
             windows: vec![Session { active_index: 2, ..Default::default() }],
             wanted: false,
+            arriving: false,
+            place: None,
         };
         save_json(&path, &s).unwrap();
         assert_eq!(load_json_or_default::<Session>(&path), s);

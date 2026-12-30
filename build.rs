@@ -151,6 +151,8 @@ mod asset_minify {
         "ui/shared/link_preview.js",
         "ui/chrome/app.js",
         "ui/chrome/ntp.js",
+        "ui/chrome/strip.js",
+        "ui/chrome/drag.js",
         "ui/overlay/overlay.js",
         "ui/pages/lists.js",
         "ui/pages/history.js",
@@ -167,6 +169,7 @@ mod asset_minify {
         "ui/pages/stats.js",
         "ui/pages/timemachine.js",
         "ui/pages/timemachine_compare.js",
+        "src/extensions/compat.js",
     ];
 
     const HTML_FILES: &[&str] = &[

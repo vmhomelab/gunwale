@@ -125,6 +125,8 @@ struct ChromeState<'a> {
     fullscreen: bool,
     maximized: bool,
     custom_window_controls: bool,
+    /// Rust follows the pointer of a tab that left the strip.
+    follows_drags: bool,
     macos_traffic_lights_pad: u32,
     is_private: bool,
     /// The window is for one site.
@@ -152,6 +154,12 @@ struct ChromeState<'a> {
     downloads: DownloadsInfo,
     /// The page in front was saved before.
     has_snapshots: bool,
+    /// This window can have extensions: their button shows.
+    extensions: bool,
+    /// The one whose popup is open.
+    extension_popup: Option<&'a str>,
+    /// The page of a store shows an extension that can be added.
+    offers_extension: bool,
     active_panel: Option<&'static str>,
     bookmarks_bar: Vec<BarItem<'a>>,
     update: Option<UpdatePill<'a>>,
@@ -197,6 +205,7 @@ impl Browser {
             return;
         }
         self.chrome_dirty = false;
+        self.tell_name();
         let json = {
             let state = self.chrome_state();
             serde_json::to_string(&state)
@@ -241,6 +250,8 @@ impl Browser {
             Some(super::overlay::PanelKind::PasswordPrompt) => Some("passwordPrompt"),
             Some(super::overlay::PanelKind::PasswordAutofill) => Some("passwordAutofill"),
             Some(super::overlay::PanelKind::CloseQuestion) => Some("closeQuestion"),
+            Some(super::overlay::PanelKind::Extensions) => Some("extensions"),
+            Some(super::overlay::PanelKind::ExtensionAdd) => Some("extensionAdd"),
             None => None,
         };
         let on_new_tab = is_new_tab(url);
@@ -315,6 +326,7 @@ impl Browser {
             fullscreen: self.full_screen.is_on(),
             maximized: self.maximized,
             custom_window_controls: crate::platform::CUSTOM_WINDOW_CONTROLS,
+            follows_drags: crate::platform::FOLLOWS_DRAGS,
             macos_traffic_lights_pad: crate::platform::MACOS_TRAFFIC_LIGHTS_PAD,
             is_private,
             app: self.app_state(),
@@ -355,6 +367,9 @@ impl Browser {
             }),
             downloads,
             has_snapshots: web && self.has_snapshots(),
+            extensions: self.shows_extensions(),
+            extension_popup: self.views.extension_popup_id(),
+            offers_extension: self.offers_extension(url),
             active_panel,
             bookmarks_bar: bar,
             update,

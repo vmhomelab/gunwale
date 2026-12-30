@@ -1979,6 +1979,13 @@ pub enum Job {
         path: PathBuf,
         respond: FileResponder,
     },
+    /// Is a file on the disk as it is `wanted` (`None`: not there at all), after everything that was sent
+    /// before? See [`is_on_disk`].
+    CheckFile {
+        path: PathBuf,
+        wanted: Option<Vec<u8>>,
+        respond: Box<dyn FnOnce(bool) + Send>,
+    },
     /// Delete a file, after everything that was sent before to be written in it.
     RemoveFile {
         path: PathBuf,
@@ -2159,6 +2166,10 @@ fn run(
         }
         if let Job::ReadFile { path, respond } = job {
             respond(std::fs::read(path).ok());
+            continue;
+        }
+        if let Job::CheckFile { path, wanted, respond } = job {
+            respond(is_on_disk(&path, wanted.as_deref()));
             continue;
         }
         if let Job::RemoveFile { path } = &job {
@@ -2400,10 +2411,21 @@ fn handle(
         Job::LoadFavicon { .. }
         | Job::SaveFile { .. }
         | Job::ReadFile { .. }
+        | Job::CheckFile { .. }
         | Job::RemoveFile { .. }
         | Job::Shutdown => {}
     }
     Ok(())
+}
+
+/// Whether the file at `path` is as it is `wanted`: with these bytes, or not there. One that can't be read is
+/// neither of them.
+fn is_on_disk(path: &Path, wanted: Option<&[u8]>) -> bool {
+    match (std::fs::read(path), wanted) {
+        (Ok(found), Some(wanted)) => found == wanted,
+        (Err(e), None) => e.kind() == std::io::ErrorKind::NotFound,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -2899,8 +2921,20 @@ mod tests {
             let tx = tx.clone();
             h.send(Job::ReadFile { path: note.clone(), respond: Box::new(move |bytes| tx.send(bytes).unwrap()) });
         }
+        let (tx, checked) = mpsc::channel();
+        let check = |wanted: Option<&str>| {
+            let (tx, wanted) = (tx.clone(), wanted.map(|text| text.as_bytes().to_vec()));
+            h.send(Job::CheckFile { path: note.clone(), wanted, respond: Box::new(move |ok| tx.send(ok).unwrap()) });
+        };
+        ["two", "one"].into_iter().for_each(|text| check(Some(text)));
+        check(None);
         h.send(Job::RemoveFile { path: note.clone() });
+        check(None);
+        check(Some("two"));
         worker.shutdown();
+        assert_eq!(checked.try_iter().collect::<Vec<_>>(), [true, false, false, true, false]);
+        // What can't be read says nothing. A folder is the same on every system.
+        assert!(!is_on_disk(dir.path(), None) && !is_on_disk(dir.path(), Some(b"two")));
         assert_eq!(std::fs::read(&file).unwrap(), b"{}", "pending writes are flushed on shutdown");
         assert_eq!(read.try_iter().map(Option::unwrap).collect::<Vec<_>>(), [b"one", b"two"]);
         assert!(!note.exists());

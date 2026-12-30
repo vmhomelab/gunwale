@@ -86,7 +86,7 @@ use windows::Win32::UI::Shell::{
     SHAppBarMessage, SHCreateItemFromParsingName, SHCreateMemStream, SIGDN_FILESYSPATH, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, CallWindowProcW, DefWindowProcW, EnumWindows, GA_ROOT, GWL_STYLE, GWLP_WNDPROC,
+    ASFW_ANY, AllowSetForegroundWindow, CallWindowProcW, DefWindowProcW, EnumWindows, GA_PARENT, GA_ROOT, GWL_STYLE, GWLP_WNDPROC,
     GetAncestor, GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowLongW, GetWindowPlacement, GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IsIconic, IsWindowVisible, IsZoomed, MINMAXINFO,
     NCCALCSIZE_PARAMS, PostMessageW, SIZE_MAXIMIZED, SIZE_RESTORED, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYSIZEFRAME,
@@ -103,7 +103,7 @@ use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use wry::{MemoryUsageLevel, ScrollBarStyle, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 
 use super::{
-    AddressWatch, ClearKinds, Cut, DownloadHooks, EngineOptions, EngineSwitches, Enough, FilesDone, Gesture, LinkClick, MemoryDone, NativeFilterFn,
+    AddressWatch, ClearKinds, Cut, DownloadHooks, EngineOptions, EngineSwitches, Enough, ExtensionMenuItem, FilesDone, Gesture, LinkClick, MemoryDone, NativeFilterFn,
     OWN_WORLD, PageText, PendingDownload, PictureDone, PrivacyRequestPolicy, TabHooks, TabSignal, TitlebarMetrics, WebContextMenuInfo, WindowEventSignal, WindowThemeColors,
     windows_downloads::Arrival,
 };
@@ -122,6 +122,10 @@ pub const NATIVE_DOWNLOADS: bool = true;
 
 /// Whether the downloads of the engine go on when their window closed, and still tell their end.
 pub const DOWNLOADS_GO_ON: bool = false;
+/// Whether the page of a tab can go to another window as it is ([`move_page`]).
+pub const MOVES_PAGES: bool = true;
+/// Whether the program has the pointer of a dragged tab, wherever it is on the screen (`windows_drag`).
+pub const FOLLOWS_DRAGS: bool = true;
 /// Permission requests are answered natively (see [`Engine::attach_tab`]).
 pub const NATIVE_PERMISSIONS: bool = true;
 /// The navigation handler of `wry` answers for every page.
@@ -177,7 +181,7 @@ const fn colorref(r: u8, g: u8, b: u8) -> u32 {
 /// * no translate/shopping/sidebar/collections/discover/media-router helpers
 ///   and no spare renderer kept warm,
 /// * no background networking, crash reporting, domain reliability, sync,
-///   default apps/extensions, or `<a ping>`,
+///   default apps, or `<a ping>`, and no extensions while there is none,
 /// * no component updates: the first check would come after a year of running. Never
 ///   `--disable-component-update`: with it the engine doesn't register the Widevine that Windows
 ///   already has in the engine's folder, and Netflix answers with the error D7701-1003,
@@ -190,7 +194,7 @@ msEdgeCollections,msEdgeSidebarV2,msEdgeDiscover,OptimizationHints,MediaRouter,D
 InterestFeedContentSuggestions,AutofillServerCommunication,HeavyAdIntervention{smart_screen} \
 --disable-background-networking --component-updater=initial-delay=31536000,disable-pings --disable-sync --no-pings \
 --disable-breakpad --disable-crash-reporter --disable-domain-reliability \
---no-first-run --disable-default-apps --disable-extensions \
+--no-first-run --disable-default-apps{no_extensions} \
 --disable-speech-api --disable-auto-reload";
 
 /// The switches for a profile. The first of them, `--process-per-site`, puts the tabs of a site in one
@@ -202,7 +206,8 @@ InterestFeedContentSuggestions,AutofillServerCommunication,HeavyAdIntervention{s
 /// the video in both cases.
 fn browser_args(switches: EngineSwitches) -> String {
     let smart_screen = if switches.smart_screen { "" } else { ",msSmartScreenProtection" };
-    let mut args = DEFAULT_BROWSER_ARGS.replace("{smart_screen}", smart_screen);
+    let no_extensions = if switches.extensions { "" } else { " --disable-extensions" };
+    let mut args = DEFAULT_BROWSER_ARGS.replace("{smart_screen}", smart_screen).replace("{no_extensions}", no_extensions);
     if !switches.smart_screen {
         args.push_str(" --disable-client-side-phishing-detection");
     }
@@ -612,6 +617,9 @@ unsafe extern "system" fn frameless_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     };
 
+    if let Some(answer) = super::windows_drag::on_message(hwnd, msg, wparam, lparam) {
+        return answer;
+    }
     match msg {
         // Alt or F10 alone: Windows would wait for a letter of the menu bar, which this window does
         // not have, and the next letter that the person types would be lost. With Alt+Space the
@@ -1041,6 +1049,12 @@ thread_local! {
     static LAST_BLOCK_3P_COOKIES: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
+/// Profile of the top bar and of our internal pages while there are extensions. The engine loads
+/// those per profile: they can't see this one, not even with the `debugger` permission, so they
+/// never reach the settings, the passwords or the messages to this program. Websites stay in the
+/// profile they always had, with their cookies.
+const OWN_PAGES_PROFILE: &str = "interface";
+
 pub fn configure_builder(builder: WebViewBuilder<'_>, options: EngineOptions) -> WebViewBuilder<'_> {
     if !options.is_chrome {
         LAST_BLOCK_3P_COOKIES.with(|c| c.set(Some(options.block_third_party_cookies)));
@@ -1048,7 +1062,13 @@ pub fn configure_builder(builder: WebViewBuilder<'_>, options: EngineOptions) ->
     // WebView2 requires every view in the same profile to pass identical
     // additional browser arguments, so only vary by what is read once at
     // startup (never by runtime-toggleable prefs or `is_chrome`).
+    let builder = if options.switches.extensions && options.is_internal {
+        builder.with_profile_name(OWN_PAGES_PROFILE)
+    } else {
+        builder
+    };
     builder
+        .with_browser_extensions_enabled(options.switches.extensions)
         .with_https_scheme(true)
         .with_additional_browser_args(browser_args(options.switches))
         .with_incognito(options.is_private)
@@ -1179,6 +1199,8 @@ struct PageMenu {
     deferral: ICoreWebView2Deferral,
     copy_image: Option<i32>,
     paste: Option<i32>,
+    /// The commands of extensions in this menu. No other number is passed on.
+    extensions: Vec<i32>,
 }
 
 thread_local! {
@@ -1186,7 +1208,7 @@ thread_local! {
 }
 
 /// Run a command of the open page menu. Returns false if it has none.
-fn choose_in_page_menu(command: fn(&PageMenu) -> Option<i32>) -> bool {
+fn choose_in_page_menu(command: impl Fn(&PageMenu) -> Option<i32>) -> bool {
     let chosen = PAGE_MENU.with_borrow(|menu| {
         menu.as_ref().and_then(|menu| {
             // SAFETY: live COM object, on the UI thread.
@@ -1207,6 +1229,11 @@ pub fn copy_image(_view: &WebView, _url: &str, _page: &str) {
 pub fn paste_from_menu(view: &WebView) -> bool {
     focus_view(view);
     choose_in_page_menu(|menu| menu.paste)
+}
+
+/// Run what an extension put in the open page menu.
+pub fn run_extension_item(command: i32) -> bool {
+    choose_in_page_menu(|menu| menu.extensions.contains(&command).then_some(command))
 }
 
 pub fn close_page_menu() {
@@ -1275,7 +1302,8 @@ pub fn attach_page_menu(view: &WebView, signal: Rc<dyn Fn(TabSignal)>) {
                     }
                 }
 
-                let can_copy_image = wait_for_choice(&args) && image_url.is_some();
+                let (can_copy_image, extensions) = wait_for_choice(&args);
+                let can_copy_image = can_copy_image && image_url.is_some();
                 signal(TabSignal::ContextMenu(WebContextMenuInfo {
                     x,
                     y,
@@ -1284,6 +1312,7 @@ pub fn attach_page_menu(view: &WebView, signal: Rc<dyn Fn(TabSignal)>) {
                     can_copy_image,
                     selection_text,
                     is_editable,
+                    extensions,
                 }));
                 Ok(())
             })),
@@ -1293,12 +1322,13 @@ pub fn attach_page_menu(view: &WebView, signal: Rc<dyn Fn(TabSignal)>) {
 }
 
 /// Keep WebView2 waiting for the choice in our menu, if that can be a command of the engine.
-/// Returns whether it can copy an image.
+/// Returns whether it can copy an image, and what extensions added.
 ///
 /// # Safety
 /// `args` belongs to the event being handled, on the UI thread.
-unsafe fn wait_for_choice(args: &ICoreWebView2ContextMenuRequestedEventArgs) -> bool {
+unsafe fn wait_for_choice(args: &ICoreWebView2ContextMenuRequestedEventArgs) -> (bool, Vec<ExtensionMenuItem>) {
     let (mut copy_image, mut paste) = (None, None);
+    let mut extensions = Vec::new();
     // SAFETY: see above.
     let menu = unsafe {
         (|| {
@@ -1312,13 +1342,17 @@ unsafe fn wait_for_choice(args: &ICoreWebView2ContextMenuRequestedEventArgs) -> 
                 let command = match take_pwstr(name).as_str() {
                     "copyImage" => &mut copy_image,
                     "paste" => &mut paste,
+                    "extension" => {
+                        extensions.extend(super::windows_extensions::menu_item(&item, 0).ok().flatten());
+                        continue;
+                    }
                     _ => continue,
                 };
                 let mut id = -1;
                 item.CommandId(&mut id)?;
                 *command = Some(id);
             }
-            if copy_image.is_none() && paste.is_none() {
+            if copy_image.is_none() && paste.is_none() && extensions.is_empty() {
                 return Ok(None);
             }
             windows::core::Result::Ok(Some(PageMenu {
@@ -1326,13 +1360,17 @@ unsafe fn wait_for_choice(args: &ICoreWebView2ContextMenuRequestedEventArgs) -> 
                 deferral: args.GetDeferral()?,
                 copy_image,
                 paste,
+                extensions: extensions.iter().flat_map(ExtensionMenuItem::commands).collect(),
             }))
         })()
     };
     let menu = menu.unwrap_or_default();
     let can_copy_image = menu.as_ref().is_some_and(|menu| menu.copy_image.is_some());
+    if menu.is_none() {
+        extensions.clear(); // nobody waits for a choice
+    }
     PAGE_MENU.set(menu);
-    can_copy_image
+    (can_copy_image, extensions)
 }
 
 /// The engine drops the tooltip together with the `title` it came from.
@@ -1718,10 +1756,13 @@ fn track_focus(view: &WebView) {
     let mut token = 0i64;
     // SAFETY: live COM controller and window, on the UI thread.
     let tracked = unsafe {
-        let window = GetAncestor(view.hwnd(), GA_ROOT).0 as isize;
         view.controller().add_GotFocus(
             &FocusChangedEventHandler::create(Box::new(move |controller, _| {
                 if let Some(controller) = controller {
+                    // Asked each time: a page can go to another window.
+                    let mut parent = HWND::default();
+                    controller.ParentWindow(&mut parent)?;
+                    let window = GetAncestor(parent, GA_ROOT).0 as isize;
                     LAST_FOCUS.with_borrow_mut(|last| last.insert(window, controller));
                 }
                 Ok(())
@@ -1731,6 +1772,17 @@ fn track_focus(view: &WebView) {
     };
     if let Err(e) = tracked {
         tracing::warn!("could not follow the keyboard focus: {e}");
+    }
+}
+
+/// The size of a window with its frame. `tao` adds a title bar to what it is asked for, which ours don't
+/// have.
+pub fn set_whole_size(window: &Window, size: tao::dpi::PhysicalSize<u32>) {
+    let (width, height) = (size.width as i32, size.height as i32);
+    let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    // SAFETY: a live window of this thread.
+    if let Err(e) = unsafe { SetWindowPos(HWND(window.hwnd() as _), None, 0, 0, width, height, flags) } {
+        tracing::warn!("a window keeps its usual size: {e}");
     }
 }
 
@@ -2078,7 +2130,6 @@ fn private_mb(process: u32) -> Option<f32> {
 }
 
 pub struct Engine {
-    chrome: ICoreWebView2,
     window_signal: Rc<RefCell<Option<WindowSignalCb>>>,
     downloads: DownloadHooks,
 }
@@ -2148,26 +2199,58 @@ pub fn link_click_now() -> Option<LinkClick> {
     down(VK_CONTROL).then(|| LinkClick { shift: down(VK_SHIFT) })
 }
 
+/// The window doesn't get the keys that are pressed in a view: `tell` does.
+pub fn watch_keys(view: &WebView, tell: WindowSignalCb) {
+    watch_keys_for(view, Rc::new(RefCell::new(Some(tell))));
+}
+
+fn watch_keys_for(view: &WebView, tell: Rc<RefCell<Option<WindowSignalCb>>>) {
+    if let Err(e) = install_accelerator_hook(&view.controller(), tell) {
+        tracing::warn!("could not watch the keys of a view: {e}");
+    }
+}
+
+/// Put a view into another window of this program. The page goes on as it is. False: it stays where it is.
+pub fn move_page(view: &WebView, window: &Window) -> bool {
+    // SAFETY: a plain query about a live window of ours.
+    let parent = || unsafe { GetAncestor(view.hwnd(), GA_PARENT) };
+    let before = parent();
+    if let Err(e) = view.reparent(window.hwnd()) {
+        tracing::warn!("a page could not go to another window: {e}");
+        // `wry` has more steps after the one that moves it.
+        if parent() != before
+            && let Err(e) = view.reparent(before.0 as isize)
+        {
+            tracing::error!("nor back to its own: {e}");
+        }
+        return false;
+    }
+    let controller = view.controller();
+    // The old window gives the keyboard back to what had it last.
+    LAST_FOCUS.with_borrow_mut(|last| last.retain(|_, had| *had != controller));
+    // The lists of a page (`<select>`) open where the engine thinks that the window is.
+    // SAFETY: live COM controller, on the UI thread.
+    let _ = unsafe { controller.NotifyParentWindowPositionChanged() };
+    true
+}
+
 impl Engine {
     pub fn new(chrome: &WebView, _paths: &Paths, downloads: DownloadHooks, _rules: NativeFilterFn) -> Self {
         track_focus(chrome);
         Self {
-            chrome: chrome.webview(),
             window_signal: Rc::default(),
             downloads,
         }
     }
 
-    /// Who answers the keys of the views that [`watch_keys`](Self::watch_keys) knows.
+    /// Who answers the keys of the views that [`watch_window_keys`](Self::watch_window_keys) knows.
     pub fn set_window_signal_handler(&self, handler: Rc<dyn Fn(WindowEventSignal)>) {
         *self.window_signal.borrow_mut() = Some(handler);
     }
 
-    /// The window doesn't get the keys that are pressed in a view.
-    pub fn watch_keys(&self, view: &WebView) {
-        if let Err(e) = install_accelerator_hook(&view.controller(), Rc::clone(&self.window_signal)) {
-            tracing::warn!("could not watch the keys of a view: {e}");
-        }
+    /// [`watch_keys`] for the views that stay in this window.
+    pub fn watch_window_keys(&self, view: &WebView) {
+        watch_keys_for(view, Rc::clone(&self.window_signal));
     }
 
     /// Internal pages keep the engine's menu, which follows the language of the system.
@@ -2195,7 +2278,7 @@ impl Engine {
         set_default_background(view, (255, 255, 255, 255));
         track_focus(view);
         super::windows_downloads::begin_near(view, &(self.downloads.folder)());
-        if let Err(e) = attach(view, hooks, self.downloads.clone()) {
+        if let Err(e) = attach(view, hooks) {
             tracing::warn!("could not install tab hooks: {e}");
         }
     }
@@ -2213,14 +2296,15 @@ impl Engine {
         }
     }
 
-    pub fn clear_data(&self, _chrome: &WebView, kinds: ClearKinds, done: Box<dyn FnOnce(bool) + Send>) {
+    /// In the profile of `view`.
+    pub fn clear_data(&self, view: &WebView, kinds: ClearKinds, done: Box<dyn FnOnce(bool) + Send>) {
+        let view = view.webview();
         if kinds.permissions || kinds.everything {
-            let view = self.chrome.clone();
-            forget_answers(&self.chrome, move |ok| {
+            forget_answers(&view.clone(), move |ok| {
                 clear_kinds(&view, kinds, Box::new(move |cleared| done(ok && cleared)));
             });
         } else {
-            clear_kinds(&self.chrome, kinds, done);
+            clear_kinds(&view, kinds, done);
         }
     }
 }
@@ -2243,7 +2327,7 @@ fn forget_answers(view: &ICoreWebView2, then: impl FnOnce(bool) + 'static) {
             }
         }
     };
-    // SAFETY: valid COM objects owned by the live chrome web view, on its thread.
+    // SAFETY: valid COM objects owned by the live web view, on its thread.
     let profile = view
         .cast::<ICoreWebView2_13>()
         .and_then(|w| unsafe { w.Profile() })
@@ -2317,11 +2401,11 @@ fn clear_kinds(view: &ICoreWebView2, kinds: ClearKinds, done: Box<dyn FnOnce(boo
         Some(since) => {
             // Up to the end of this second.
             let now = crate::storage::unix_now().max(since) + 1;
-            // SAFETY: valid COM objects owned by the live chrome web view.
+            // SAFETY: valid COM objects owned by the live web view.
             unsafe { profile.ClearBrowsingDataInTimeRange(mask, since as f64, now as f64, &handler) }
         }
         None => {
-            // SAFETY: valid COM objects owned by the live chrome web view.
+            // SAFETY: valid COM objects owned by the live web view.
             unsafe { profile.ClearBrowsingData(mask, &handler) }
         }
     };
@@ -2626,7 +2710,6 @@ fn source_of(view: &ICoreWebView2) -> Option<String> {
 fn attach(
     view: &WebView,
     hooks: TabHooks,
-    downloads: DownloadHooks,
 ) -> windows::core::Result<()> {
     let webview = view.webview();
     let env = view.environment();
@@ -2642,6 +2725,7 @@ fn attach(
         if let Ok(settings) = webview.Settings() {
             let _ = settings.SetIsBuiltInErrorPageEnabled(hooks.security_warnings);
         }
+        super::windows_extensions::attach_extension_pages(&webview, Rc::clone(&hooks.signal))?;
         // Content blocker: every subresource, including frames and workers.
         let filter = HSTRING::from("*");
         match webview.cast::<ICoreWebView2_22>() {
@@ -3120,7 +3204,7 @@ fn attach(
                     let content_type = op.MimeType(&mut raw_type).map(|()| take_pwstr(raw_type)).unwrap_or_default();
 
                     let held = (arrival == Arrival::New)
-                        .then(|| super::windows_downloads::hold(&args, &op, &wv_dl, &downloads, checked));
+                        .then(|| super::windows_downloads::hold(&args, &op, &wv_dl, checked));
                     let offer = held
                         .and_then(|held| held.inspect_err(|e| tracing::warn!("a download could not wait: {e}")).ok());
                     if offer.is_none() {
@@ -3347,6 +3431,7 @@ mod tests {
         smart_screen: false,
         capture_videos: true,
         share_sites: false,
+        extensions: false,
     };
 
     #[test]

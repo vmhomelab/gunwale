@@ -88,6 +88,14 @@ jobs:
         shell: bash
         run: MB_ENGINE_TESTS=1 cargo test --test engine
 
+      # An extension that may do everything, against a page of ours.
+      - name: Engine checks of extensions
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: bash
+        run: MB_ENGINE_TESTS=1 cargo test --test extensions_engine
+
       - name: Engine checks on Linux (also links, addresses and the windows of sites)
         if: runner.os == 'Linux'
         continue-on-error: true

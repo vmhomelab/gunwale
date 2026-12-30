@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
+use super::extensions::Forgets;
 use super::windows::News;
 use super::{
     Browser, ClearJob, DownloadNotice, KeyringRequest, MigrationPayload, PendingDownload, QueryTarget,
@@ -126,6 +127,13 @@ const ANSWER_LIMIT: Duration = Duration::from_secs(5);
 const OFFER_CHECK: Duration = Duration::from_millis(200);
 
 /// What the web engine holds while our own downloader asks for the same file.
+/// A download that goes to another window with the page that it comes from.
+pub(super) struct MovedFile {
+    download: downloads::MovedDownload,
+    request: Option<PendingDownload>,
+    peak_speed: Option<u64>,
+}
+
 pub(super) struct Offered {
     offer: u64,
     /// Until when our own downloader may answer.
@@ -741,7 +749,7 @@ impl Browser {
         else {
             return platform::drop_offer(offer);
         };
-        if !platform::take_offer(offer, id, &dest, replaces) {
+        if !platform::take_offer(offer, id, &dest, replaces, &self.reach.downloads) {
             let error = Some(format!("{}the engine has it no more", downloader::NOT_GIVEN));
             self.end_download(id, false, false, None, None, error);
         } else if paused {
@@ -792,9 +800,12 @@ impl Browser {
                     *peak = (*peak).max(speed);
                 }
             }
-            DownloadNotice::Unsure(_) => {
-                // It needs an answer, whatever the panel does with files that are done.
-                self.show_downloads();
+            DownloadNotice::Unsure(id) => {
+                // It needs an answer, whatever the panel does with files that are done. When it went to
+                // another window meanwhile, it asks there.
+                if self.downloads.borrow().get(id).is_some() {
+                    self.show_downloads();
+                }
             }
             DownloadNotice::Picture { url, saved } => {
                 let id = {
@@ -992,6 +1003,26 @@ impl Browser {
         self.chrome_dirty = true;
     }
 
+    /// This window closes and `to` stays: that one goes on with what is still on its way.
+    pub fn hand_over_files(&mut self, to: &mut Self) {
+        self.views.park_with(&mut to.views, &to.reach);
+        // All of this list, also when its page went to another window before.
+        let mut files = platform::move_downloads(None, &self.reach.downloads, &to.reach.downloads);
+        // What our own downloader tells names this window, and `main.rs` finds the one that has the file.
+        files.extend(self.active_downloads.keys());
+        files.sort_unstable();
+        files.dedup();
+        to.active_downloads.extend(self.active_downloads.drain());
+        to.offered.extend(self.offered.drain());
+        let files = files.into_iter().filter_map(|id| self.give_download(id)).collect();
+        to.take_downloads(files);
+    }
+
+    /// Whether the download is in the list of this window.
+    pub fn has_download(&self, id: u64) -> bool {
+        self.downloads.borrow().get(id).is_some()
+    }
+
     /// The window closes, and what runs in it ends, except where the engine goes on without it. It may have a
     /// whole file whose end it didn't tell: that one stays.
     pub(super) fn end_downloads(&mut self) {
@@ -1000,11 +1031,12 @@ impl Browser {
             ctrl.cancel();
         }
         self.active_downloads.clear();
-        self.offered.clear();
+        // The page of an offer can be in another window by now.
+        self.offered.drain().for_each(|(_, held)| platform::drop_offer(held.offer));
         let ids: Vec<u64> =
             self.downloads.borrow().items().iter().filter(|d| downloads::is_running(d)).map(|d| d.id).collect();
         self.gone.set(true);
-        self.views.end_downloads();
+        self.views.end_downloads(&self.reach.downloads);
         for id in ids.into_iter().filter(|id| !platform::DOWNLOADS_GO_ON || ours.contains(id)) {
             {
                 // Nobody would tell the end later, and the other windows would show it as one that runs. When
@@ -1016,6 +1048,37 @@ impl Browser {
                 }
             }
             self.store_end(id);
+        }
+    }
+
+    /// The page of a download goes to another window: that one has it from now on, and here it is one of the
+    /// stored list.
+    pub(super) fn give_download(&mut self, id: u64) -> Option<MovedFile> {
+        let download = self.downloads.borrow_mut().take(id)?;
+        self.downloads_dirty = true;
+        self.chrome_dirty = true;
+        self.read_downloads_again(false);
+        let (request, peak_speed) = (self.download_requests.remove(&id), self.download_peak_speed.remove(&id));
+        Some(MovedFile { download, request, peak_speed })
+    }
+
+    /// See [`give_download`](Self::give_download).
+    pub(super) fn take_downloads(&mut self, files: Vec<MovedFile>) {
+        if files.is_empty() {
+            return;
+        }
+        let mut asks = false;
+        for MovedFile { download, request, peak_speed } in files {
+            let mut model = self.downloads.borrow_mut();
+            let id = model.put(download);
+            asks |= model.get(id).is_some_and(|d| d.asks);
+            self.download_requests.extend(request.map(|request| (id, request)));
+            self.download_peak_speed.extend(peak_speed.map(|speed| (id, speed)));
+        }
+        self.downloads_dirty = true;
+        self.chrome_dirty = true;
+        if asks {
+            self.show_downloads();
         }
     }
 
@@ -1287,7 +1350,7 @@ impl Browser {
             }
             return;
         }
-        self.clearing = Some(ClearJob { reply, pending, ok: true, is_factory_reset: false });
+        self.clearing = Some(ClearJob { reply, pending, ok: true, later: false, is_factory_reset: false });
         if db_pending {
             let tag = self.new_tag(QueryTarget::Clear);
             let what = ClearSelection {
@@ -1340,20 +1403,21 @@ impl Browser {
     }
 
     /// The end is told as [`UserEvent::DataCleared`].
-    fn clear_engine(&self, kinds: ClearKinds) {
+    fn clear_engine(&mut self, kinds: ClearKinds) {
         let (proxy, window) = (self.proxy.clone(), self.views.window_id());
         let done = move |ok| drop(proxy.send_event(UserEvent::DataCleared { window, ok }));
         self.views.clear_data(kinds, Box::new(done));
     }
 
     /// The engine forgets what was typed in the forms of every website.
-    pub fn forget_forms(&self) {
+    pub fn forget_forms(&mut self) {
         self.views.clear_data(ClearKinds { forms: true, ..Default::default() }, Box::new(|_| {}));
     }
 
     /// What this window remembers of visited sites besides the pages that are open.
     pub(super) fn forget_visits(&mut self) {
         self.tabs.forget_closed();
+        self.windows.borrow_mut().forget_closed();
         self.stats.forget_sites();
     }
 
@@ -1445,6 +1509,7 @@ impl Browser {
         let _ = std::fs::remove_file(self.paths.workspaces_file());
         super::webapps::forget_all(&self.paths);
         self.workspace = None;
+        let extensions = self.remove_all_extensions();
         self.paths.wallpaper().remove();
         self.notes_text.clear();
         // After the last words that may still wait to be saved.
@@ -1459,15 +1524,18 @@ impl Browser {
         self.tell_windows(News::ForgetVisits);
         self.tell_windows(News::Downloads { cleared: true });
         self.tell_windows(News::Scripts(Vec::new()));
-        let of_browser = [self.paths.session_file(), self.paths.config_file()];
+        let of_browser = [self.paths.session_file(), self.paths.config_file(), self.paths.extensions_file()];
         for file in of_browser.into_iter().chain([self.paths.workspaces_file(), self.paths.apps_file()]) {
             let _ = std::fs::remove_file(crate::config::set_aside(&file));
         }
         self.stats.take_delta();
         self.storage.send(Job::ResetStats);
 
-        let pending = 2 + u8::from(self.clear_machine(None));
-        self.clearing = Some(ClearJob { reply, pending, ok: vault.is_ok(), is_factory_reset: true });
+        let waits = extensions != Forgets::Never;
+        let pending = 2 + u8::from(self.clear_machine(None)) + u8::from(waits);
+        let ok = vault.is_ok();
+        let later = extensions == Forgets::Later;
+        self.clearing = Some(ClearJob { reply, pending, ok, later, is_factory_reset: true });
         let tag = self.new_tag(QueryTarget::Clear);
         self.storage.send(Job::Clear {
             tag,
@@ -1493,7 +1561,7 @@ impl Browser {
         let Some(job) = self.clearing.take() else { return };
         if let Some((tab, cap)) = job.reply {
             if job.is_factory_reset {
-                self.send_to_page(tab, cap, &json!({ "type": "factoryResetDone", "ok": job.ok }));
+                self.send_to_page(tab, cap, &json!({ "type": "factoryResetDone", "ok": job.ok, "later": job.later }));
                 self.send_page_state(tab, cap);
                 self.send_userscripts(tab, cap);
             } else {

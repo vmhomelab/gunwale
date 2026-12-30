@@ -458,6 +458,23 @@ a.kv {
   margin-left: 8px;
 }
 
+/* ---------- Extensions ---------- */
+.setting.ext .site-icon {
+  align-self: flex-start;
+  margin-top: 2px;
+}
+
+.ext-link {
+  display: flex;
+  flex: 0 1 360px;
+  gap: 8px;
+}
+
+.ext-link .field {
+  flex: 1;
+  min-width: 0;
+}
+
 /* ---------- Sliders, checkboxes, colours ---------- */
 .range-row {
   width: 260px;
