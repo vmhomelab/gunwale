@@ -5,9 +5,10 @@
 //!   *by Rust* when the web view is created, never by the page itself.
 //! * A message from a tab is additionally classified by the URL that sent it:
 //!   only our own internal pages get a privileged capability.
-//! * External websites ([`Capability::Web`]) may only send keyboard shortcuts,
-//!   and only with the per-tab secret token that our initialization script
-//!   keeps inside a closure (page scripts cannot read it).
+//! * External websites ([`Capability::Web`]) may only send keyboard shortcuts
+//!   (and the Chrome Web Store that its button was used), and only with the
+//!   per-tab secret token that our initialization script keeps inside a closure
+//!   (page scripts cannot read it).
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -739,6 +740,75 @@ pub enum IpcMessage {
     ResetAppearance,
     /// Load per-site userscript & custom CSS rules.
     GetUserscripts,
+    /// The extensions of the profile.
+    GetExtensions,
+    /// The person used the button for an extension on a page of the Chrome Web Store: to add it, or
+    /// to remove it. Any website may send this, and only a page of the store gets a question shown.
+    StoreButton {
+        #[serde(default)]
+        remove: bool,
+        token: String,
+    },
+    /// Fetch an extension and show what it may do: the one of a link, or of the store page that is
+    /// open. Nothing is added before `confirmExtension`.
+    AddExtension {
+        #[serde(default)]
+        link: Option<String>,
+    },
+    /// The same with a file or a folder that the person picks.
+    AddExtensionFile {
+        #[serde(default)]
+        folder: bool,
+    },
+    /// Show what the waiting new version of an extension may do.
+    ReviewExtensionUpdate {
+        id: String,
+    },
+    /// The answer to the question about an extension.
+    ConfirmExtension {
+        accept: bool,
+    },
+    /// The person used an extension: its popup opens. `x` and `y`: under its button in the toolbar
+    /// (right edge, bottom). Without them, where the list was.
+    RunExtension {
+        id: String,
+        #[serde(default)]
+        x: Option<f64>,
+        #[serde(default)]
+        y: Option<f64>,
+    },
+    /// Show the button of an extension in the toolbar, or not.
+    PinExtension {
+        id: String,
+        pinned: bool,
+    },
+    /// A right click on the button of an extension.
+    ExtensionContextMenu {
+        id: String,
+        x: f64,
+        y: f64,
+    },
+    /// Open the page of a store where extensions are.
+    OpenExtensionStore {
+        #[serde(default)]
+        edge: bool,
+    },
+    OpenExtensionOptions {
+        id: String,
+    },
+    SetExtensionEnabled {
+        id: String,
+        enabled: bool,
+    },
+    RemoveExtension {
+        id: String,
+    },
+    UpdateExtensions,
+    SetExtensionAutoUpdate {
+        enabled: bool,
+    },
+    /// Start the browser again so that the engine takes its first extension.
+    RestartForExtensions,
     /// Save per-site userscript & custom CSS rules.
     SaveUserscripts {
         rules: Vec<UserScriptRule>,
@@ -896,6 +966,7 @@ pub enum Panel {
     HoverCard,
     PasswordAutofill,
     TimeMachine,
+    Extensions,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -973,6 +1044,7 @@ impl IpcMessage {
                 | Self::GetStats { .. }
                 | Self::GetPowerStatus
                 | Self::GetUserscripts
+                | Self::GetExtensions
                 | Self::GetHistory { .. }
                 | Self::GetBookmarks { .. }
                 | Self::GetBookmarkFolders
@@ -1017,6 +1089,19 @@ impl IpcMessage {
             | Self::ImportFromBrowser { .. }
             | Self::UndoImportBatch { .. }
             | Self::SaveUserscripts { .. }
+            | Self::AddExtension { .. }
+            | Self::AddExtensionFile { .. }
+            | Self::ReviewExtensionUpdate { .. }
+            | Self::RunExtension { .. }
+            | Self::PinExtension { .. }
+            | Self::ExtensionContextMenu { .. }
+            | Self::OpenExtensionStore { .. }
+            | Self::OpenExtensionOptions { .. }
+            | Self::SetExtensionEnabled { .. }
+            | Self::RemoveExtension { .. }
+            | Self::UpdateExtensions
+            | Self::SetExtensionAutoUpdate { .. }
+            | Self::RestartForExtensions
             | Self::SaveQuickLinks { .. }
             | Self::SaveNotes { .. }
             | Self::SetNewTabWallpaper { .. }
@@ -1044,8 +1129,12 @@ impl IpcMessage {
             // Neither saves nor shows anything there.
             | Self::TimeMachine { .. } => false,
 
+            // What an extension is asked for there gets an answer that says no.
+            Self::GetExtensions
+            | Self::StoreButton { .. }
+            | Self::ConfirmExtension { .. }
             // The window, its tabs and its panels.
-            Self::Ready
+            | Self::Ready
             | Self::NewTab { .. }
             | Self::OpenLink { .. }
             | Self::LinkClicked { .. }
@@ -1222,6 +1311,7 @@ pub fn authorize(cap: Capability, body: &str, tab_token: Option<&str>) -> Result
             | IpcMessage::PageDrawn { token }
             | IpcMessage::PageUsed { token }
             | IpcMessage::PageTyped { token }
+            | IpcMessage::StoreButton { token, .. }
             | IpcMessage::LinkClicked { token, .. } => Some(token.as_str()),
             _ => return Err(Denied::NotAllowed),
         };
@@ -1326,6 +1416,10 @@ pub fn is_allowed(cap: Capability, msg: &IpcMessage) -> bool {
                 | M::SetSplitRatio { .. }
                 | M::TabHover { .. }
                 | M::TabHoverEnd
+                // Only for the open page: the link is for the settings.
+                | M::AddExtension { link: None }
+                | M::RunExtension { .. }
+                | M::ExtensionContextMenu { .. }
         ),
         Capability::Overlay => matches!(
             msg,
@@ -1363,6 +1457,12 @@ pub fn is_allowed(cap: Capability, msg: &IpcMessage) -> bool {
                 | M::ContextMenuAction { .. }
                 | M::PasswordPromptAction { .. }
                 | M::CloseWindowNow { .. }
+                | M::ConfirmExtension { .. }
+                | M::RunExtension { .. }
+                | M::PinExtension { .. }
+                | M::OpenExtensionStore { .. }
+                | M::OpenExtensionOptions { .. }
+                | M::RestartForExtensions
         ),
         Capability::Settings => matches!(
             msg,
@@ -1391,6 +1491,17 @@ pub fn is_allowed(cap: Capability, msg: &IpcMessage) -> bool {
                 | M::ResetAppearance
                 | M::GetUserscripts
                 | M::SaveUserscripts { .. }
+                | M::GetExtensions
+                | M::AddExtension { link: Some(_) }
+                | M::AddExtensionFile { .. }
+                | M::ReviewExtensionUpdate { .. }
+                | M::OpenExtensionStore { .. }
+                | M::OpenExtensionOptions { .. }
+                | M::SetExtensionEnabled { .. }
+                | M::RemoveExtension { .. }
+                | M::UpdateExtensions
+                | M::SetExtensionAutoUpdate { .. }
+                | M::RestartForExtensions
                 | M::UpdateAdblockLists
                 | M::OpenDefaultApps
                 | M::CheckForUpdates
@@ -1504,7 +1615,7 @@ pub fn is_allowed(cap: Capability, msg: &IpcMessage) -> bool {
             )
         }
         Capability::TimeMachine => matches!(msg, M::GetState | M::OpenPage { .. }),
-        Capability::Web => matches!(msg, M::LoginEvent { .. }),
+        Capability::Web => matches!(msg, M::LoginEvent { .. } | M::StoreButton { .. }),
     }
 }
 
@@ -1960,6 +2071,49 @@ mod tests {
         assert!(authorize(Capability::Passwords, r#"{"cmd":"vaultList"}"#, None).is_ok());
         assert_eq!(authorize(Capability::Passwords, r#"{"cmd":"setAutostart","enabled":true}"#, None), Err(Denied::NotAllowed));
         assert_eq!(authorize(Capability::Passwords, r#"{"cmd":"factoryReset","confirm":"RESET"}"#, None), Err(Denied::NotAllowed));
+    }
+
+    #[test]
+    fn a_page_of_a_site_can_not_touch_extensions() {
+        let all = [
+            r#"{"cmd":"getExtensions"}"#,
+            r#"{"cmd":"addExtension"}"#,
+            r#"{"cmd":"addExtension","link":"x"}"#,
+            r#"{"cmd":"addExtensionFile","folder":true}"#,
+            r#"{"cmd":"reviewExtensionUpdate","id":"x"}"#,
+            r#"{"cmd":"confirmExtension","accept":true}"#,
+            r#"{"cmd":"runExtension","id":"x"}"#,
+            r#"{"cmd":"pinExtension","id":"x","pinned":true}"#,
+            r#"{"cmd":"extensionContextMenu","id":"x","x":1,"y":2}"#,
+            r#"{"cmd":"openExtensionStore"}"#,
+            r#"{"cmd":"openExtensionOptions","id":"x"}"#,
+            r#"{"cmd":"setExtensionEnabled","id":"x","enabled":true}"#,
+            r#"{"cmd":"removeExtension","id":"x"}"#,
+            r#"{"cmd":"updateExtensions"}"#,
+            r#"{"cmd":"setExtensionAutoUpdate","enabled":false}"#,
+            r#"{"cmd":"restartForExtensions"}"#,
+        ];
+        let caps = [Capability::Chrome, Capability::Overlay, Capability::Settings];
+        for body in all {
+            assert_eq!(authorize(Capability::Web, body, Some("t")), Err(Denied::NotAllowed), "{body}");
+            assert_eq!(authorize(Capability::Passwords, body, None), Err(Denied::NotAllowed), "{body}");
+            assert!(caps.iter().any(|cap| authorize(*cap, body, None).is_ok()), "{body}");
+        }
+        // The page that asks for an extension is never the one that agrees to it.
+        for cap in [Capability::Chrome, Capability::Settings] {
+            assert_eq!(authorize(cap, all[5], None), Err(Denied::NotAllowed));
+        }
+        // The button of the store needs the secret of the tab, and says nothing about which extension.
+        let button = r#"{"cmd":"storeButton","token":"t"}"#;
+        assert_eq!(
+            authorize(Capability::Web, button, Some("t")),
+            Ok(IpcMessage::StoreButton { remove: false, token: "t".into() })
+        );
+        assert_eq!(authorize(Capability::Web, button, Some("other")), Err(Denied::BadToken));
+        assert_eq!(authorize(Capability::Web, r#"{"cmd":"storeButton"}"#, Some("t")), Err(Denied::Malformed));
+        assert_eq!(authorize(Capability::Settings, button, None), Err(Denied::NotAllowed));
+        assert_eq!(authorize(Capability::Overlay, all[1], None), Err(Denied::NotAllowed));
+        assert_eq!(authorize(Capability::Chrome, all[2], None), Err(Denied::NotAllowed));
     }
 
     #[test]

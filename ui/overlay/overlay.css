@@ -236,6 +236,11 @@ body::after {
   color: var(--accent-contrast);
 }
 
+.btn:disabled {
+  opacity: 0.5;
+  pointer-events: none;
+}
+
 .btn.primary:hover {
   background: color-mix(in srgb, var(--accent-fill) 88%, var(--text-primary));
 }
@@ -1112,4 +1117,40 @@ body::after {
 .workspace .btn,
 .workspace .btn:hover {
   color: var(--danger);
+}
+
+/* ---------- Extensions ---------- */
+
+.ext-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.ext-row .row {
+  flex: 1;
+  min-width: 0;
+}
+
+.ext-row .icon-btn.on,
+.pin-line.on .icon {
+  color: var(--accent-text);
+}
+
+.head > .site-icon,
+.head > .mono {
+  align-self: flex-start;
+  margin-top: 5px;
+}
+
+.grants {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0 0 0 16px;
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
 }

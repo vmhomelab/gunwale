@@ -18,6 +18,7 @@
 //! * `timemachine.rs` — snapshots of pages and sessions;
 //! * `windows.rs` — what several normal windows have in common.
 
+mod extensions;
 mod lists;
 mod overlay;
 mod pages;
@@ -28,6 +29,8 @@ mod updates;
 mod windows;
 mod webapps;
 mod workspaces;
+
+pub use extensions::ExtensionEvent;
 
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::RandomState;
@@ -468,6 +471,11 @@ pub enum UserEvent {
         from: WindowId,
         news: News,
     },
+    /// Extensions: files that are ready, answers of the engine, and the popup.
+    Extension {
+        window: WindowId,
+        event: ExtensionEvent,
+    },
     /// Native OS window events (frameless controls, focus, mouse back/forward, shortcuts).
     WindowSignal {
         window: WindowId,
@@ -519,6 +527,8 @@ struct ClearJob {
     reply: Option<(TabId, Capability)>,
     pending: u8,
     ok: bool,
+    /// A part of it is only done at the next start.
+    later: bool,
     is_factory_reset: bool,
 }
 
@@ -597,6 +607,8 @@ pub struct Browser {
     latest_import_batch: Option<ImportBatchSummary>,
     /// Lazy per-site userscripts & custom CSS (empty = zero overhead).
     userscripts: UserScriptStore,
+    /// Extensions (Windows). Without any it is an empty list and the engine starts without them.
+    extensions: extensions::Extensions,
     /// Local New Tab scratchpad notes (loaded lazily only if enabled).
     notes_text: String,
     /// Changes with the picture that the views get: part of its address.
@@ -669,6 +681,8 @@ pub struct Browser {
     restarting: bool,
     restart_helper: Option<update_install::Helper>,
     lists: lists::Lists,
+    /// Start again as it is, with the same tabs.
+    relaunch: bool,
     /// Pages that finished loading before the blocker had its rules.
     unhidden: HashSet<TabId>,
     settling: HashMap<TabId, Settling>,
@@ -1032,8 +1046,16 @@ impl Browser {
             }
         };
 
+        let extensions = match beside {
+            Some(other) => extensions::Extensions::beside(&other.extensions),
+            None if is_private || !platform::EXTENSIONS => extensions::Extensions::default(),
+            None => extensions::Extensions::load(&paths.extensions_file()),
+        };
         // The engine runs already, with what it was started with.
-        let switches = beside.map_or_else(|| config.engine_switches(), |b| b.engine_switches);
+        let switches = beside.map_or_else(
+            || EngineSwitches { extensions: extensions.wants_engine(), ..config.engine_switches() },
+            |b| b.engine_switches,
+        );
         // A restart for an update shows the window as it was.
         let maximized = session.restart && session.maximized;
         let mut views = Views::new(
@@ -1128,6 +1150,7 @@ impl Browser {
             bookmark_urls: HashSet::new(),
             latest_import_batch: None,
             userscripts,
+            extensions,
             notes_text,
             wallpaper_version: 1,
             wallpaper_task: 0,
@@ -1173,6 +1196,7 @@ impl Browser {
             restarting: false,
             restart_helper: None,
             lists: lists::Lists::default(),
+            relaunch: false,
             unhidden: HashSet::new(),
             settling: HashMap::new(),
             boxes: HashMap::new(),
@@ -1198,6 +1222,7 @@ impl Browser {
         browser.open_first_tabs(session, launch_urls);
         browser.start_updates();
         browser.start_lists();
+        browser.start_extensions();
         if !is_private {
             browser.query(QueryTarget::Startup, Query::ZoomLevels);
             browser.query(QueryTarget::BookmarkCache, Query::Bookmarks { text: String::new() });
@@ -1519,6 +1544,8 @@ impl Browser {
                 .is_some_and(|p| !matches!(p, overlay::PanelKind::Suggestions | overlay::PanelKind::HoverCard))
         {
             self.views.focus_overlay();
+        } else if self.views.focus_extension_popup() {
+            // A question of the engine was answered: the popup goes on.
         } else if !platform::refocus(&self.views.window) {
             self.focus_active();
         }
@@ -1543,6 +1570,7 @@ impl Browser {
     }
 
     pub fn relayout(&mut self) {
+        self.close_extension_popup(false);
         let layout = self.layout();
         self.views.relayout(layout, &self.leaving.tabs);
         self.sync_titlebar_metrics();
@@ -1790,6 +1818,7 @@ impl Browser {
         self.old_protections.remove(&id);
         if self.views.kind(id) == Some(ViewKind::Web) {
             self.blank_views.insert(id);
+            self.check_extensions_once();
         }
         self.tabs.set_loading(id, true);
         if let Some(t) = self.tabs.get_mut(id) {
@@ -1810,6 +1839,7 @@ impl Browser {
         self.leave_page_full_screen(Some(act.current));
         self.hide_overlay();
         self.opened_behind = None;
+        self.close_extension_popup(false);
         let stay_in_split = self.tabs.split_view().is_some_and(|sv| sv.primary == act.current || sv.secondary == act.current);
         let mut previous: Vec<TabId> = Vec::new();
         if !stay_in_split
@@ -2991,6 +3021,7 @@ impl Browser {
                     self.on_uninstall_failed(reply, &error);
                 }
             }
+            UserEvent::Extension { event, .. } => self.on_extension_event(event),
             UserEvent::WindowSignal { signal, .. } => match signal {
                 WindowEventSignal::NavigateBack => {
                     self.note_action();
@@ -3304,6 +3335,9 @@ impl Browser {
             }
             TabSignal::OpenTab(url) => self.on_new_window(id, &url, None),
             TabSignal::OpenLink { url, click } => self.on_new_window(id, &url, Some(click)),
+            TabSignal::OpenExtensionPage { url, source, by_person } => {
+                self.on_extension_page_wanted(&url, &source, by_person);
+            }
             TabSignal::PopupOpened => self.note_popup(),
             TabSignal::CloseRequested => self.close_tab(id),
             TabSignal::LoadStarted(load) => {
@@ -3331,6 +3365,12 @@ impl Browser {
                 self.pending_aborts.remove(&id);
                 maybe_shrink_map(&mut self.pending_aborts);
                 let url = request.url.clone();
+                if let Some(wanted) = crate::extensions::engine_request(&url) {
+                    // Nothing is at that address: it stands for an extension of the store.
+                    request.offer.into_iter().for_each(platform::drop_offer);
+                    self.on_engine_extension(id, wanted);
+                    return;
+                }
                 self.on_download_requested(request);
                 if !is_web(&url) {
                     // The page made the file itself, and stays as it is.
@@ -3814,6 +3854,10 @@ impl Browser {
                 if msg.is_action() {
                     self.note_action();
                 }
+                if let IpcMessage::StoreButton { remove, .. } = msg {
+                    self.on_store_button(url, remove);
+                    return;
+                }
                 if self.is_private() && !msg.allowed_in_private() {
                     self.refuse_in_private(source, cap, &msg);
                 } else {
@@ -3845,6 +3889,7 @@ impl Browser {
                 Source::Chrome => {
                     let first = !std::mem::replace(&mut self.chrome_ready, true);
                     self.chrome_dirty = true;
+                    self.send_pinned_extensions();
                     // The first New Tab asked for the address bar before there was one. Not when the
                     // person has gone to another window or program by now.
                     let on_new_tab = self.tabs.active_id().is_some_and(|id| !self.views.has_view(id));
@@ -4441,6 +4486,30 @@ impl Browser {
                     self.save_userscripts(id, cap, rules);
                 }
             }
+            // Answered in `on_ipc`, which knows the address of the page.
+            IpcMessage::StoreButton { .. } => {}
+            IpcMessage::GetExtensions => {
+                if let Some(id) = source_tab {
+                    self.send_extensions(id, cap);
+                }
+            }
+            IpcMessage::AddExtension { link } => self.add_extension(link.as_deref()),
+            IpcMessage::AddExtensionFile { folder } => self.add_extension_file(folder),
+            IpcMessage::ReviewExtensionUpdate { id } => self.review_extension_update(&id),
+            IpcMessage::ConfirmExtension { accept } => self.confirm_extension(accept),
+            IpcMessage::RunExtension { id, x, y } => {
+                let at = x.zip(y).filter(|(x, y)| source == Source::Chrome && x.is_finite() && y.is_finite());
+                self.run_extension(&id, at);
+            }
+            IpcMessage::PinExtension { id, pinned } => self.pin_extension(&id, pinned),
+            IpcMessage::ExtensionContextMenu { id, x, y } => self.show_extension_menu(&id, x, y),
+            IpcMessage::OpenExtensionStore { edge } => self.open_extension_store(edge),
+            IpcMessage::OpenExtensionOptions { id } => self.open_extension_options(&id),
+            IpcMessage::SetExtensionEnabled { id, enabled } => self.set_extension_enabled(&id, enabled),
+            IpcMessage::RemoveExtension { id } => self.remove_extension(&id),
+            IpcMessage::UpdateExtensions => self.update_extensions(),
+            IpcMessage::SetExtensionAutoUpdate { enabled } => self.set_extension_auto_update(enabled),
+            IpcMessage::RestartForExtensions => self.restart_for_extensions(),
             IpcMessage::CheckForUpdates => self.start_update_check(true),
             IpcMessage::SetMemorySaver { enabled } => {
                 if self.config.performance.memory_saver != enabled {
@@ -4972,6 +5041,10 @@ impl Browser {
             "shortcut": keys::label(Shortcut::Print, lang),
         }));
         items.push(serde_json::json!({ "type": "separator" }));
+        if !info.extensions.is_empty() {
+            items.extend(info.extensions.iter().map(extensions::menu_row));
+            items.push(serde_json::json!({ "type": "separator" }));
+        }
         if platform::VIEW_SOURCE {
             items.push(serde_json::json!({
                 "label": i18n::t(lang, "contextMenu.viewSource"),
@@ -5046,6 +5119,7 @@ impl Browser {
 
         let submenu: Vec<serde_json::Value> = TOOLBAR_MENU_BUTTONS
             .iter()
+            .filter(|(key, _)| *key != "extensions" || self.shows_extensions())
             .filter_map(|(key, label_key)| {
                 let enabled = toolbar_button_get(tb, key)?;
                 Some(serde_json::json!({
@@ -5096,11 +5170,19 @@ impl Browser {
         {
             platform::copy_image(view, image, &tab.url);
         }
+        if action == "extensionItem"
+            && let Some(command) = value.as_deref().and_then(|v| v.parse().ok())
+        {
+            platform::run_extension_item(command);
+        }
         let pasted = action == "paste"
             && self.tabs.active_id().and_then(|id| self.views.view(id)).is_some_and(platform::paste_from_menu);
         self.hide_overlay();
         // The menu had the keyboard: give it back before the action, which may move it elsewhere.
         self.focus_active();
+        if value.as_deref().is_some_and(|id| self.on_extension_menu(action, id)) {
+            return;
+        }
         match action {
             "saveSnapshot" => self.save_active_tab(true),
             "showSnapshots" => self.show_in_machine(None, false),
@@ -5945,6 +6027,9 @@ impl Browser {
         if let Some(at) = self.tick_updates(now) {
             push_deadline(at);
         }
+        if let Some(at) = self.tick_extensions(now) {
+            push_deadline(at);
+        }
 
         if let Some(at) = self.tick_lists(now) {
             push_deadline(at);
@@ -5987,6 +6072,9 @@ impl Browser {
         }
         if self.config.time_machine.sessions {
             self.commit_session("", false);
+        }
+        if !ending && !self.is_private() {
+            self.leave_extensions();
         }
         if !comes_back && !self.is_private() {
             // The windows of sites belong to the engine, which goes on with the other windows.
@@ -6051,7 +6139,7 @@ fn group_color_hex(color: TabGroupColor) -> &'static str {
     }
 }
 
-const TOOLBAR_MENU_BUTTONS: [(&str, &str); 16] = [
+const TOOLBAR_MENU_BUTTONS: [(&str, &str); 17] = [
     ("downloads", "settings.appearance.btnDownloads"),
     ("privateWindow", "settings.appearance.btnPrivate"),
     ("stats", "settings.appearance.btnStats"),
@@ -6068,6 +6156,7 @@ const TOOLBAR_MENU_BUTTONS: [(&str, &str); 16] = [
     ("capture", "settings.appearance.btnCapture"),
     ("timeMachine", "settings.appearance.btnTimeMachine"),
     ("zoom", "settings.appearance.btnZoom"),
+    ("extensions", "settings.appearance.btnExtensions"),
 ];
 
 fn toolbar_button_get(tb: &ToolbarButtons, key: &str) -> Option<bool> {
@@ -6092,6 +6181,7 @@ fn toolbar_button_mut<'a>(tb: &'a mut ToolbarButtons, key: &str) -> Option<&'a m
         "capture" => Some(&mut tb.capture),
         "timeMachine" => Some(&mut tb.time_machine),
         "zoom" => Some(&mut tb.zoom),
+        "extensions" => Some(&mut tb.extensions),
         _ => None,
     }
 }
@@ -6255,7 +6345,7 @@ fn reopen_tabs(tabs: &mut TabManager, session: &Session, now: Instant) -> Option
     let mut ids = Vec::with_capacity(session.tabs.len());
     let mut active = None;
     for (i, t) in session.tabs.iter().enumerate() {
-        if navigation::normalize_url(&t.url).is_none() {
+        if !navigation::can_reopen(&t.url) {
             continue;
         }
         let id = tabs.open(&t.url, &t.title, Placement::End, t.pinned, true, now);

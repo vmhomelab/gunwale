@@ -20,13 +20,13 @@
 //! sealed keyboard-shortcut channel that requires a per-tab secret.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
+use std::collections::{BTreeSet, HashMap};
 use std::hash::{BuildHasher, Hasher};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use tao::event_loop::{EventLoopProxy, EventLoopWindowTarget};
@@ -71,6 +71,18 @@ const OVERLAY_IDLE: Duration = Duration::from_secs(60);
 const OVERLAY_RESTS: Duration = Duration::from_secs(1);
 /// The same for one that was only prepared: the pointer passed and no panel was opened.
 const OVERLAY_UNUSED: Duration = Duration::from_secs(8);
+/// The hidden view of [`Views::site_profile`] is dropped after this time without use.
+const SITE_PROFILE_IDLE: Duration = Duration::from_secs(20);
+/// Largest and smallest popup of an extension, the same as in Chrome (logical pixels).
+const EXTENSION_POPUP_MAX: (f64, f64) = (800.0, 600.0);
+const EXTENSION_POPUP_MIN: f64 = 25.0;
+/// The popup takes the keyboard in steps: losing it this soon after it shows means nothing.
+const EXTENSION_POPUP_GRACE: Duration = Duration::from_millis(350);
+/// A popup that closed goes on without being seen for this long. Many close first and then open a
+/// tab, and the engine hands that request to the view that was used last: without it the tab is lost.
+const EXTENSION_POPUP_END: Duration = Duration::from_millis(1500);
+/// How long a question of the engine may stay open for a popup that closed meanwhile.
+const EXTENSION_QUESTION: Duration = Duration::from_secs(60);
 
 /// Decode the embedded 48x48 rounded-square PNG window icon once (< 1 KB compressed).
 fn window_icon() -> Option<Icon> {
@@ -200,6 +212,8 @@ struct TabView {
     token: String,
     kind: ViewKind,
     loads: ViewLoads,
+    /// Set for a website while there are extensions.
+    place: Option<SitePlace>,
     /// Whether the engine draws it, and where: asking again costs a call to another process.
     shown: Cell<bool>,
     bounds: Cell<Rect>,
@@ -268,15 +282,83 @@ impl Overlay {
 /// The file with the picture of the New Tab page.
 type WallpaperSlot = Arc<RwLock<Option<PathBuf>>>;
 
+thread_local! {
+    /// The open views in the profile of the websites, those of every window, while there are extensions.
+    static SITE_VIEWS: RefCell<BTreeSet<u64>> = const { RefCell::new(BTreeSet::new()) };
+}
+
+/// The place of a view among them. The engine numbers its tabs in the same order.
+struct SitePlace(u64);
+
+impl SitePlace {
+    fn next() -> Self {
+        let ViewId(number) = ViewId::next();
+        SITE_VIEWS.with_borrow_mut(|open| open.insert(number));
+        Self(number)
+    }
+
+    /// How many are older.
+    fn order(&self) -> usize {
+        SITE_VIEWS.with_borrow(|open| open.range(..self.0).count())
+    }
+}
+
+impl Drop for SitePlace {
+    fn drop(&mut self) {
+        let _ = SITE_VIEWS.try_with(|open| open.borrow_mut().remove(&self.0));
+    }
+}
+
+/// See [`Views::site_profile`].
+struct SiteHelper {
+    view: WebView,
+    _place: SitePlace,
+    used: Instant,
+}
+
+/// The popup of an extension, in a view of its own that ends with it.
+struct ExtensionPopup {
+    /// The extension.
+    id: String,
+    view: WebView,
+    _place: SitePlace,
+    /// Where its right edge and its top go (logical pixels).
+    corner: (f64, f64),
+    shown_at: Cell<Option<Instant>>,
+    /// Closed for the person. The view ends at this time.
+    ends_at: Option<Instant>,
+}
+
+/// What the popup of an extension reports.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PopupSignal {
+    /// The page wants to be this large (logical pixels).
+    Size(f64, f64),
+    /// It lost the keyboard: the person clicked somewhere else.
+    Left,
+    /// Escape, or `window.close()`.
+    Closed,
+    /// It has to ask whether it may work with the site.
+    Ask,
+    /// The person answered.
+    Asked,
+    /// It has no popup, and does nothing with a click either.
+    Nothing,
+    /// A link or a script wants this page in a tab.
+    Open(String),
+}
+
 pub struct Views {
     // Field order matters for drop order: web views first, then the engine
     // state, context, host and finally the window.
     tabs: HashMap<TabId, TabView>,
     /// Pages whose tab is gone, while the engine still writes a file that came from them: it says
     /// nothing more about it once the view ends.
-    parked: Vec<WebView>,
+    parked: Vec<(WebView, Option<SitePlace>)>,
     split: Option<SplitView>,
     overlay: Option<Overlay>,
+    extension_popup: Option<ExtensionPopup>,
+    site_helper: Option<SiteHelper>,
     chrome: WebView,
     engine: Engine,
     /// Of every normal window.
@@ -447,6 +529,47 @@ impl Gestures {
     }
 }
 
+/// Part of [`shortcut_script`] on the pages of the Chrome Web Store. Its button for an extension asks
+/// the engine, which shows a window of Edge and then downloads from an address that does not exist.
+/// Here it asks us instead. The message carries nothing but which button it was: the browser reads
+/// from the address which extension the page is about, and then asks the person.
+const STORE_SCRIPT: &str = r#"
+  if (location.origin === "https://chromewebstore.google.com" && window.chrome) {
+    var ask = function (remove) { send('{"cmd":"storeButton","remove":' + remove + ',"token":"' + TOKEN + '"}'); };
+    var answer = function (args, value) {
+      var done = args[args.length - 1];
+      if (typeof done === "function") done(value);
+      return Promise.resolve(value);
+    };
+    var store = chrome.webstorePrivate, manage = chrome.management;
+    if (store && store.beginInstallWithManifest3) {
+      store.beginInstallWithManifest3 = function () { ask(false); return answer(arguments, "user_cancelled"); };
+    }
+    if (manage && manage.uninstall) {
+      manage.uninstall = function () { ask(true); return answer(arguments); };
+    }
+  }"#;
+
+type Told = Box<dyn FnOnce(bool) + Send>;
+
+/// Two answers that together make the one for `done`: good when both are. They may come on any thread.
+fn after_both(done: Told) -> (Told, Told) {
+    let last = Arc::new(Mutex::new((None::<bool>, Some(done))));
+    let half = || -> Told {
+        let last = Arc::clone(&last);
+        Box::new(move |ok| {
+            let mut state = last.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(first) = state.0.replace(ok) else { return };
+            let done = state.1.take();
+            drop(state);
+            if let Some(done) = done {
+                done(first && ok);
+            }
+        })
+    };
+    (half(), half())
+}
+
 fn unix_millis() -> u64 {
     std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_millis() as u64)
 }
@@ -478,11 +601,12 @@ fn shortcut_script(token: &str, used_until: u64) -> String {
         if platform::TELLS_LINK_CLICKS { "" } else { LINK_CLICK_SCRIPT },
         if platform::SHOWS_BEFORE_DRAWING { DRAWN_SCRIPT } else { "" },
         &if platform::SEES_INPUT { String::new() } else { used_script(used_until) },
+        if platform::EXTENSIONS { STORE_SCRIPT } else { "" },
     )
 }
 
 /// The parts of [`shortcut_script`] share one closure, and so their names.
-fn page_script(token: &str, clicks: &str, drawn: &str, used: &str) -> String {
+fn page_script(token: &str, clicks: &str, drawn: &str, used: &str, store: &str) -> String {
     format!(
         r#"(function () {{
   "use strict";
@@ -512,7 +636,7 @@ fn page_script(token: &str, clicks: &str, drawn: &str, used: &str) -> String {
       typed = true;
       send('{{"cmd":"pageTyped","token":"' + TOKEN + '"}}');
     }}
-  }}, true);{clicks}{drawn}{used}
+  }}, true);{clicks}{drawn}{used}{store}
 }})();"#
     )
 }
@@ -580,6 +704,7 @@ impl Views {
             let options = EngineOptions {
                 switches,
                 is_chrome: true,
+                is_internal: true,
                 is_private,
                 dark_pages: theme_colors.dark_pages,
                 remember_forms: true,
@@ -649,6 +774,8 @@ impl Views {
             parked: Vec::new(),
             split: None,
             overlay: None,
+            extension_popup: None,
+            site_helper: None,
             chrome,
             engine,
             context,
@@ -704,6 +831,11 @@ impl Views {
             for t in self.tabs.values().filter(|t| t.kind == ViewKind::Web) {
                 platform::set_page_theme(&t.view, colors.dark_pages);
             }
+        } else if self.switches.extensions
+            && let Some(site) = self.tabs.values().find(|t| t.kind == ViewKind::Web)
+        {
+            // It belongs to the profile, and with extensions the websites have one of their own.
+            platform::set_page_theme(&site.view, colors.dark_pages);
         }
     }
 
@@ -874,6 +1006,7 @@ impl Views {
         let options = EngineOptions {
             switches: self.switches,
             is_chrome: false,
+            is_internal: kind == ViewKind::Internal,
             is_private: self.is_private,
             dark_pages: self.dark_pages,
             remember_forms: self.remember_forms,
@@ -971,7 +1104,11 @@ impl Views {
                     let new_tab = new_tab_handler(self.proxy.clone(), window_id, Rc::clone(&owner));
                     let gestures = Rc::clone(&gestures);
                     builder = builder.with_new_window_req_handler(move |url, features| {
-                        let refused = match platform::gesture_for(&url) {
+                        let gesture = platform::gesture_for(&url);
+                        if url.starts_with(crate::extensions::SCHEME) {
+                            return NewWindowResponse::Deny; // `TabSignal::OpenExtensionPage` tells who asks
+                        }
+                        let refused = match gesture {
                             Gesture::Seen => false,
                             Gesture::InPage => gestures.are_ours(),
                             Gesture::None => true,
@@ -1039,6 +1176,7 @@ impl Views {
                 owner,
                 _address: address,
                 view,
+                place: self.site_place(kind),
                 token,
                 kind,
                 loads,
@@ -1068,14 +1206,14 @@ impl Views {
     fn remove_tab_view(&mut self, id: TabId, end: fn(WebView)) -> bool {
         let view = self.tabs.remove(&id);
         let removed = view.is_some();
-        if let Some(TabView { owner, view, .. }) = view {
+        if let Some(TabView { owner, view, place, .. }) = view {
             if platform::has_downloads(&view) {
                 owner.set(NO_TAB);
                 platform::set_background(&view, true, false);
                 if let Err(e) = view.set_visible(false).and_then(|()| view.load_url("about:blank")) {
                     tracing::warn!("a page could not be put away for its download: {e}");
                 }
-                self.parked.push(view);
+                self.parked.push((view, place));
             } else {
                 end(view);
             }
@@ -1090,7 +1228,7 @@ impl Views {
     /// Let the parked pages go whose files are whole.
     pub fn release_parked(&mut self) {
         let before = self.parked.len();
-        self.parked.retain(platform::has_downloads);
+        self.parked.retain(|(view, _)| platform::has_downloads(view));
         if self.parked.len() != before {
             self.tidy_at = Some(Instant::now() + TIDY_AFTER_CLOSE);
         }
@@ -1098,7 +1236,8 @@ impl Views {
 
     /// The window closes: what the engine still writes for its pages ends.
     pub fn end_downloads(&mut self) {
-        self.tabs.values().map(|t| &t.view).chain(&self.parked).for_each(platform::end_downloads);
+        let parked = self.parked.iter().map(|(view, _)| view);
+        self.tabs.values().map(|t| &t.view).chain(parked).for_each(platform::end_downloads);
         self.parked.clear();
     }
 
@@ -1504,14 +1643,279 @@ impl Views {
 
     /// Whether the engine keeps what is typed in the forms of websites.
     pub fn set_remember_forms(&mut self, on: bool) {
-        if std::mem::replace(&mut self.remember_forms, on) != on {
-            platform::remember_forms(&self.chrome, on);
+        if std::mem::replace(&mut self.remember_forms, on) != on
+            && let Some(view) = self.site_view()
+        {
+            // Without one the next website says it.
+            platform::remember_forms(view, on);
         }
     }
 
     /// Clear what the engine keeps. `done` may run on any thread.
-    pub fn clear_data(&self, kinds: ClearKinds, done: Box<dyn FnOnce(bool) + Send>) {
-        self.engine.clear_data(&self.chrome, kinds, done);
+    pub fn clear_data(&mut self, kinds: ClearKinds, done: Box<dyn FnOnce(bool) + Send>) {
+        // Our own pages have a profile of their own while there are extensions: both have to be empty.
+        let done = if self.switches.extensions && kinds.everything {
+            let (first, second) = after_both(done);
+            self.engine.clear_data(&self.chrome, kinds, first);
+            second
+        } else {
+            done
+        };
+        if let Err(e) = self.site_profile() {
+            tracing::warn!("the data of the sites can't be reached: {e}");
+            done(false);
+            return;
+        }
+        if let Some(view) = self.site_view() {
+            self.engine.clear_data(view, kinds, done);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Extensions
+    // ------------------------------------------------------------------
+
+    /// An open view in the profile of the websites, which is also the one of the extensions.
+    fn site_view(&self) -> Option<&WebView> {
+        if !self.switches.extensions {
+            return Some(&self.chrome); // one profile for everything
+        }
+        let tab = self.tabs.values().find(|t| t.kind == ViewKind::Web).map(|t| &t.view);
+        tab.or(self.site_helper.as_ref().map(|helper| &helper.view))
+    }
+
+    fn site_place(&self, kind: ViewKind) -> Option<SitePlace> {
+        (self.switches.extensions && kind == ViewKind::Web).then(SitePlace::next)
+    }
+
+    /// Reach the profile of the websites. With no website open that takes a hidden empty view, which
+    /// goes away again a few seconds after its last use.
+    pub fn site_profile(&mut self) -> Result<&WebView, ViewError> {
+        if let Some(helper) = &mut self.site_helper {
+            helper.used = Instant::now();
+        } else if self.site_view().is_none() {
+            let options = self.extension_view_options();
+            let mut context = self.context.borrow_mut();
+            let builder = WebViewBuilder::new_with_web_context(&mut context)
+                .with_url("about:blank")
+                .with_bounds(Rect {
+                    position: PhysicalPosition::new(0, 0).into(),
+                    size: PhysicalSize::new(1u32, 1u32).into(),
+                })
+                .with_visible(false)
+                .with_focused(false)
+                .with_new_window_req_handler(|_, _| NewWindowResponse::Deny);
+            let builder = platform::share_engine(builder, &self.chrome);
+            let builder = platform::configure_builder(builder, options);
+            let view = self.host.build(&self.window, builder)?;
+            self.site_helper = Some(SiteHelper { view, _place: SitePlace::next(), used: Instant::now() });
+        }
+        // One of the two is there now.
+        Ok(self.site_view().unwrap_or(&self.chrome))
+    }
+
+    /// For a page of an extension, which never gets the profile of our own pages.
+    fn extension_view_options(&self) -> EngineOptions {
+        EngineOptions {
+            switches: self.switches,
+            is_chrome: false,
+            is_internal: false,
+            is_private: self.is_private,
+            dark_pages: self.dark_pages,
+            remember_forms: self.remember_forms,
+            block_third_party_cookies: false,
+            block_webgl: false,
+            webrtc_ip_protection: false,
+            site_databases: true,
+        }
+    }
+
+    /// Drop the hidden view of [`site_profile`](Self::site_profile) when nothing used it for a
+    /// while. Returns when to check again.
+    pub fn drop_idle_site_helper(&mut self, now: Instant) -> Option<Instant> {
+        let at = self.site_helper.as_ref()?.used + SITE_PROFILE_IDLE;
+        if now < at {
+            return Some(at);
+        }
+        self.site_helper = None;
+        self.tidy_at = Some(now + TIDY_AFTER_CLOSE);
+        None
+    }
+
+    /// The address of a tab as its page has it, and its place among those of all windows, oldest first.
+    pub fn site_tab_place(&self, id: TabId) -> Option<(String, usize)> {
+        let tab = self.tabs.get(&id)?;
+        Some((tab.view.url().unwrap_or_default(), tab.place.as_ref()?.order()))
+    }
+
+    /// Open the popup of an extension with its right edge and its top at `corner`. It stays out of
+    /// sight until its page says how large it is ([`PopupSignal::Size`]).
+    pub fn open_extension_popup(
+        &mut self,
+        url: &str,
+        script: &str,
+        corner: (f64, f64),
+        report: impl Fn(PopupSignal) + Clone + 'static,
+    ) -> Result<(), ViewError> {
+        self.extension_popup = None;
+        let options = self.extension_view_options();
+        let scale = self.window.scale_factor();
+        let id = crate::extensions::id_in_url(url).unwrap_or_default().to_string();
+        let home = id.clone();
+        let (sized, opened, left, moved) = (report.clone(), report.clone(), report.clone(), report.clone());
+        let context = Rc::clone(&self.context);
+        let mut context = context.borrow_mut();
+        let builder = WebViewBuilder::new_with_web_context(&mut context)
+            .with_url(url)
+            // Beside the window: a hidden page would not be laid out. Low, because a page that is as
+            // high as its view would stay that high.
+            .with_bounds(Rect {
+                position: PhysicalPosition::new(self.window.inner_size().width as i32 + 8, 0).into(),
+                size: PhysicalSize::new((EXTENSION_POPUP_MAX.0 * scale) as u32, (EXTENSION_POPUP_MIN * scale) as u32).into(),
+            })
+            .with_background_color((255, 255, 255, 255))
+            .with_clipboard(true)
+            .with_initialization_script_for_main_only(script.to_string(), true)
+            // Anybody can send these: the page is the extension's. They only say a size, or close it.
+            .with_ipc_handler(move |request| {
+                #[derive(serde::Deserialize)]
+                struct Size {
+                    width: f64,
+                    height: f64,
+                }
+                let body = request.into_body();
+                match body.as_str() {
+                    "\"close\"" => sized(PopupSignal::Closed),
+                    "\"ask\"" => sized(PopupSignal::Ask),
+                    "\"asked\"" => sized(PopupSignal::Asked),
+                    "\"nothing\"" => sized(PopupSignal::Nothing),
+                    _ => {
+                        if let Ok(size) = serde_json::from_str::<Size>(&body) {
+                            sized(PopupSignal::Size(size.width, size.height));
+                        }
+                    }
+                }
+            })
+            .with_navigation_handler(move |url| {
+                let stays = crate::extensions::id_in_url(&url) == Some(home.as_str());
+                if !stays {
+                    moved(PopupSignal::Open(url));
+                }
+                stays
+            })
+            .with_new_window_req_handler(move |url, _| {
+                opened(PopupSignal::Open(url));
+                NewWindowResponse::Deny
+            });
+        let builder = platform::share_engine(builder, &self.chrome);
+        // The size of the view follows the page: zooming would change both in turns.
+        let builder = platform::configure_builder(builder, options).with_hotkeys_zoom(false);
+        let view = self.host.build(&self.window, builder)?;
+        platform::attach_extension_popup(&view, move || left(PopupSignal::Left), move || report(PopupSignal::Closed));
+        self.extension_popup =
+            Some(ExtensionPopup { id, view, _place: SitePlace::next(), corner, shown_at: Cell::new(None), ends_at: None });
+        Ok(())
+    }
+
+    /// Give the popup the size that its page wants, and show it.
+    pub fn size_extension_popup(&self, width: f64, height: f64) {
+        let Some(popup) = self.extension_popup.as_ref().filter(|p| p.ends_at.is_none()) else { return };
+        let bounds = extension_popup_rect(popup.corner, (width, height), window_logical_size(&self.window));
+        let Some(bounds) = bounds else { return };
+        let scale = self.window.scale_factor();
+        let physical = Rect {
+            position: PhysicalPosition::new((bounds.x * scale).round() as i32, (bounds.y * scale).round() as i32).into(),
+            size: PhysicalSize::new((bounds.width * scale).round() as u32, (bounds.height * scale).round() as u32).into(),
+        };
+        if let Err(e) = popup.view.set_bounds(physical) {
+            tracing::warn!("the popup can't be placed: {e}");
+        }
+        if popup.shown_at.get().is_none() {
+            popup.shown_at.set(Some(Instant::now()));
+            platform::raise(&popup.view);
+            platform::focus_view(&popup.view);
+        }
+    }
+
+    /// Let the engine ask whether the extension may work with the site of `tab`. A script that we run
+    /// counts as a click, and without one the engine refuses to ask. Its window hangs from the view: a
+    /// popup that is not on screen waits at its place under the page meanwhile.
+    pub fn ask_in_extension_popup(&mut self, tab: TabId) {
+        let window = window_logical_size(&self.window);
+        let (Some(popup), Some(tab)) = (&mut self.extension_popup, self.tabs.get(&tab)) else { return };
+        let on_screen = popup.shown_at.get().is_some() && popup.ends_at.is_none();
+        if !on_screen && let Some(place) = extension_popup_rect(popup.corner, (400.0, 200.0), window) {
+            let scale = self.window.scale_factor();
+            platform::place_under(&popup.view, &tab.view);
+            let bounds = Rect {
+                position: PhysicalPosition::new((place.x * scale) as i32, (place.y * scale) as i32).into(),
+                size: PhysicalSize::new((place.width * scale) as u32, (place.height * scale) as u32).into(),
+            };
+            if let Err(e) = popup.view.set_bounds(bounds).and_then(|()| popup.view.set_visible(true)) {
+                tracing::warn!("an extension can't ask for the site: {e}");
+            }
+        }
+        if let Some(at) = &mut popup.ends_at {
+            // It closed and still works with the page: until the answer it stays.
+            *at = Instant::now() + EXTENSION_QUESTION;
+        }
+        if let Err(e) = popup.view.evaluate_script("self.compatAsk && compatAsk();") {
+            tracing::warn!("an extension can't ask for the site: {e}");
+        }
+    }
+
+    /// The person answered: a popup that is closed for them ends now.
+    pub fn on_extension_popup_asked(&mut self) {
+        if let Some(popup) = self.extension_popup.as_mut().filter(|p| p.ends_at.is_some()) {
+            let _ = popup.view.set_visible(false);
+            popup.ends_at = Some(Instant::now() + EXTENSION_POPUP_END);
+        }
+    }
+
+    /// Give the keyboard back to the popup that is on screen. Returns whether there is one.
+    pub fn focus_extension_popup(&self) -> bool {
+        let popup = self.extension_popup.as_ref().filter(|p| p.ends_at.is_none() && p.shown_at.get().is_some());
+        popup.inspect(|p| platform::focus_view(&p.view)).is_some()
+    }
+
+    /// Close the popup. `left`: only because it lost the keyboard, which also happens while it opens.
+    /// Returns whether there was one.
+    pub fn close_extension_popup(&mut self, left: bool) -> bool {
+        let settled = |p: &ExtensionPopup| p.shown_at.get().is_some_and(|at| at.elapsed() > EXTENSION_POPUP_GRACE);
+        let Some(popup) = self.extension_popup.as_mut().filter(|p| p.ends_at.is_none() && (!left || settled(p))) else {
+            return false;
+        };
+        popup.ends_at = Some(Instant::now() + EXTENSION_POPUP_END);
+        if let Err(e) = popup.view.set_visible(false) {
+            tracing::debug!("the popup of an extension is gone already: {e}");
+            self.extension_popup = None;
+        }
+        true
+    }
+
+    /// End a popup that closed a moment ago, with its process. Returns when to check again.
+    pub fn drop_closed_extension_popup(&mut self, now: Instant) -> Option<Instant> {
+        let at = self.extension_popup.as_ref()?.ends_at?;
+        if now < at {
+            return Some(at);
+        }
+        self.extension_popup = None;
+        self.tidy_at = Some(now + TIDY_AFTER_CLOSE);
+        None
+    }
+
+    /// End the popup at once, also one that closed a moment ago.
+    pub fn end_extension_popup(&mut self) {
+        self.extension_popup = None;
+    }
+
+    /// The extension whose popup is open.
+    pub fn extension_popup_id(&self) -> Option<&str> {
+        self.extension_popup.as_ref().filter(|p| p.ends_at.is_none()).map(|p| p.id.as_str())
+    }
+
+    pub fn pick_extension_file(&self, kind: &str) -> Option<PathBuf> {
+        platform::pick_extension_file(&self.window, kind)
     }
 
     // ------------------------------------------------------------------
@@ -1542,6 +1946,7 @@ impl Views {
         let options = EngineOptions {
             switches: self.switches,
             is_chrome: true,
+            is_internal: true,
             is_private: self.is_private,
             dark_pages: self.dark_pages,
             remember_forms: self.remember_forms,
@@ -1793,6 +2198,21 @@ fn with_portable_downloads<'a>(
         })
 }
 
+/// Where the popup of an extension goes: under its button, inside the window. `None` for a size that
+/// makes no sense.
+fn extension_popup_rect(corner: (f64, f64), wanted: (f64, f64), window: (f64, f64)) -> Option<LogicalRect> {
+    const MARGIN: f64 = 8.0;
+    if !(wanted.0.is_finite() && wanted.1.is_finite()) || wanted.0 <= 0.0 || wanted.1 <= 0.0 {
+        return None;
+    }
+    let y = corner.1.clamp(0.0, (window.1 - EXTENSION_POPUP_MIN - MARGIN).max(0.0));
+    let fit = |size: f64, most: f64, space: f64| size.min(most).min(space).max(EXTENSION_POPUP_MIN);
+    let width = fit(wanted.0, EXTENSION_POPUP_MAX.0, window.0 - 2.0 * MARGIN);
+    let height = fit(wanted.1, EXTENSION_POPUP_MAX.1, window.1 - y - MARGIN);
+    let x = (corner.0 - width).min(window.0 - width - MARGIN).max(MARGIN);
+    Some(LogicalRect { x, y, width, height })
+}
+
 fn window_logical_size(window: &Window) -> (f64, f64) {
     let size = window.inner_size().to_logical::<f64>(window.scale_factor());
     (size.width.max(1.0), size.height.max(1.0))
@@ -1920,12 +2340,39 @@ mod tests {
     }
 
     #[test]
+    fn the_popup_of_an_extension_stays_in_the_window() {
+        let place = |wanted| extension_popup_rect((1200.0, 80.0), wanted, (1280.0, 820.0));
+        assert_eq!(place((300.0, 400.0)), Some(LogicalRect { x: 900.0, y: 80.0, width: 300.0, height: 400.0 }));
+        assert_eq!(place((5000.0, 5000.0)), Some(LogicalRect { x: 400.0, y: 80.0, width: 800.0, height: 600.0 }));
+        assert_eq!(place((1.0, 1.0)).map(|r| (r.width, r.height)), Some((25.0, 25.0)));
+        for bad in [(0.0, 10.0), (f64::NAN, 10.0), (10.0, f64::INFINITY), (-5.0, 5.0)] {
+            assert_eq!(place(bad), None, "{bad:?}");
+        }
+        let small = extension_popup_rect((500.0, 400.0), (800.0, 600.0), (560.0, 360.0)).unwrap();
+        assert!(small.x >= 8.0 && small.x + small.width <= 552.0 && small.y + small.height <= 352.0, "{small:?}");
+    }
+
+    #[test]
     fn tokens_are_unique_hex() {
         let a = new_token();
         let b = new_token();
         assert_eq!(a.len(), 32);
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn both_profiles_have_to_answer() {
+        for (first, second) in [(true, true), (true, false), (false, true), (false, false)] {
+            let (tell, told) = std::sync::mpsc::channel();
+            let (a, b) = after_both(Box::new(move |ok| {
+                let _ = tell.send(ok);
+            }));
+            b(second);
+            assert!(told.try_recv().is_err(), "the other one is still at work");
+            a(first);
+            assert_eq!(told.try_recv(), Ok(first && second));
+        }
     }
 
     #[test]
@@ -1946,6 +2393,7 @@ mod tests {
         use javascriptcore::{Context, ContextExt, ExceptionExt};
         const PAGE: &str = r#"
             var listeners = {}, waiting = [], sent = [], frame = { tagName: "IFRAME" }, body = { tagName: "BODY" };
+            var location = { origin: "https://a.example" };
             var document = { activeElement: body, visibilityState: "visible", addEventListener: function () {} };
             var window = {
               addEventListener: function (kind, run) { (listeners[kind] = listeners[kind] || []).push(run); },
@@ -1973,7 +2421,7 @@ mod tests {
             clock += 5000;
             said.push(fire("pointerover", body, false), fire("pointerover", frame, false));
             JSON.stringify(said);"#;
-        let script = page_script("t", LINK_CLICK_SCRIPT, DRAWN_SCRIPT, &used_script(0));
+        let script = page_script("t", LINK_CLICK_SCRIPT, DRAWN_SCRIPT, &used_script(0), STORE_SCRIPT);
         let context = Context::new();
         let mut answer = String::new();
         for code in [PAGE, "var clock = 1e6; Date.now = function () { return clock; };", &script, TEST] {

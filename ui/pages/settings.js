@@ -1082,10 +1082,12 @@
     stats: "btnStats",
     sleepIndicator: "btnSleep",
     energyIndicator: "energyIndicatorBtn",
+    extensions: "btnExtensions",
   };
 
   SECTIONS.toolbar = function () {
     Object.keys(TOOLBAR_BUTTONS).forEach(function (name) {
+      if (name === "extensions" && !SECTIONS.extensions) return;
       var row = el("label");
       var check = el("input", "check");
       check.type = "checkbox";
@@ -2113,7 +2115,10 @@
   };
   handlers.cleared = clearedToast("settings.privacy.cleared");
   handlers.bookmarksDeleted = clearedToast("settings.privacy.bookmarksDeleted");
-  handlers.factoryResetDone = clearedToast("settings.privacy.profileErased");
+  handlers.factoryResetDone = function (msg) {
+    // The engine can't forget extensions that it doesn't run: it does so when it starts again.
+    clearedToast("settings.privacy." + (msg.later ? "profileErasedLater" : "profileErased"))(msg);
+  };
 
   // ------------------------------------------------------------------
   // 9. Autofill & vault (asked from Rust only when the section opens)
@@ -2700,7 +2705,130 @@
   };
 
   // ------------------------------------------------------------------
-  // 11. Site scripts & styles
+  // 11. Extensions (Windows)
+  // ------------------------------------------------------------------
+
+  SECTIONS.extensions = function () {
+    var data = { items: [], restart: false, interrupts: false, checking: false, autoUpdate: true };
+    var ORIGINS = { chromeStore: "fromChrome", edgeStore: "fromEdge", file: "fromFileOrigin", folder: "fromFolderOrigin" };
+    var link = $("ext-link");
+
+    function picture(item) {
+      var box = el("span", "site-icon");
+      box.style.setProperty("--hue", String(MB.hueFor(item.name)));
+      box.appendChild(el("span", "mono", MB.monogram(item.name, "")));
+      if (item.icon && item.icon.indexOf("data:image/png;base64,") === 0) {
+        var img = new Image();
+        img.alt = "";
+        img.addEventListener("load", function () { box.classList.add("has-favicon"); }, { once: true });
+        img.src = item.icon;
+        box.appendChild(img);
+      }
+      return box;
+    }
+
+    function buildRow(item) {
+      var row = el("div", "setting ext");
+      row.classList.toggle("off", !item.enabled);
+      row.appendChild(picture(item));
+
+      var text = el("div", "text");
+      text.appendChild(el("div", "label", item.name));
+      if (item.description) text.appendChild(el("div", "hint", item.description));
+      text.appendChild(el("div", "hint", MB.t("extensions.version", { version: item.version }) + " · " +
+        MB.t("extensions." + (ORIGINS[item.origin] || "fromFileOrigin"))));
+      if (item.refused) text.appendChild(el("div", "hint warn", MB.t("extensions.refused")));
+      if (item.stuck) text.appendChild(el("div", "hint warn", MB.t("extensions.stuck")));
+      if (item.waiting) text.appendChild(el("div", "hint warn", MB.t("extensions.waiting")));
+      row.appendChild(text);
+
+      var tools = el("div", "row-tools");
+      // Each change makes the list again: the name says which control had the keyboard.
+      function add(name, control) {
+        control.dataset.key = item.id + " " + name;
+        tools.appendChild(control);
+      }
+      if (item.waiting) {
+        add("review", button("btn", MB.t("extensions.review"), function () {
+          MB.send({ cmd: "reviewExtensionUpdate", id: item.id });
+        }));
+      }
+      if (item.options) {
+        add("options", button("btn ghost", MB.t("extensions.options"), function () {
+          MB.send({ cmd: "openExtensionOptions", id: item.id });
+        }));
+      }
+      add("remove", iconButton("remove", "extensions.remove", function () {
+        confirmAction({
+          title: MB.t("extensions.removeTitle", { name: item.name }),
+          desc: MB.t("extensions.removeDesc"),
+          confirmLabel: MB.t("extensions.remove"),
+          onConfirm: function () { MB.send({ cmd: "removeExtension", id: item.id }); },
+        });
+      }));
+      var toggle = el("input", "switch");
+      toggle.type = "checkbox";
+      toggle.checked = !!item.enabled;
+      toggle.setAttribute("aria-label", item.name);
+      toggle.addEventListener("change", function () {
+        MB.send({ cmd: "setExtensionEnabled", id: item.id, enabled: toggle.checked });
+      });
+      add("toggle", toggle);
+      row.appendChild(tools);
+      return row;
+    }
+
+    function render() {
+      $("ext-private-notice").hidden = !state.isPrivate;
+      $("ext-content").hidden = !!state.isPrivate;
+      if (state.isPrivate) return;
+      $("ext-restart").hidden = !data.restart;
+      $("ext-interrupts").hidden = !data.interrupts;
+      var list = $("ext-list");
+      var focused = list.contains(document.activeElement) ? document.activeElement.dataset.key : null;
+      list.textContent = "";
+      data.items.forEach(function (item) { list.appendChild(buildRow(item)); });
+      if (focused) {
+        list.querySelectorAll("[data-key]").forEach(function (control) {
+          if (control.dataset.key === focused) control.focus();
+        });
+      }
+      if (!data.items.length) list.appendChild(el("p", "empty", MB.t("extensions.empty")));
+      $("ext-auto-update").checked = !!data.autoUpdate;
+      var fromStore = data.items.some(function (i) { return i.origin === "chromeStore" || i.origin === "edgeStore"; });
+      $("ext-check").disabled = data.checking || !fromStore;
+      setText($("ext-check"), MB.t(data.checking ? "extensions.checking" : "extensions.checkNow"));
+    }
+
+    onClick("ext-restart-now", function () { MB.send({ cmd: "restartForExtensions" }); });
+    onClick("ext-open-chrome", function () { MB.send({ cmd: "openExtensionStore" }); });
+    onClick("ext-open-edge", function () { MB.send({ cmd: "openExtensionStore", edge: true }); });
+    onClick("ext-file", function () { MB.send({ cmd: "addExtensionFile", folder: false }); });
+    onClick("ext-folder", function () { MB.send({ cmd: "addExtensionFile", folder: true }); });
+    onClick("ext-check", function () { MB.send({ cmd: "updateExtensions" }); });
+    $("ext-auto-update").addEventListener("change", function () {
+      MB.send({ cmd: "setExtensionAutoUpdate", enabled: $("ext-auto-update").checked });
+    });
+    $("ext-link-form").addEventListener("submit", function (e) {
+      e.preventDefault();
+      if (!link.value.trim()) {
+        link.focus();
+        return;
+      }
+      MB.send({ cmd: "addExtension", link: link.value.trim() });
+      link.value = "";
+    });
+
+    handlers.extensions = function (msg) {
+      data = msg;
+      render();
+    };
+
+    return { render: render, show: function () { MB.send({ cmd: "getExtensions" }); } };
+  };
+
+  // ------------------------------------------------------------------
+  // 12. Site scripts & styles
   // ------------------------------------------------------------------
 
   SECTIONS.userscripts = function () {
@@ -2818,7 +2946,7 @@
   };
 
   // ------------------------------------------------------------------
-  // 12. Import & export
+  // 13. Import & export
   // ------------------------------------------------------------------
 
   SECTIONS.migration = function () {
@@ -3179,7 +3307,7 @@
   };
 
   // ------------------------------------------------------------------
-  // 13. About & updates
+  // 14. About & updates
   // ------------------------------------------------------------------
 
   SECTIONS.about = function () {
@@ -3568,6 +3696,11 @@
 
   // What this copy or its system doesn't have is neither shown nor found.
   var store = MB.meta.fromStore ? "yes" : "no";
+  document.querySelectorAll(".section[data-os], #sections [data-os]").forEach(function (node) {
+    if (node.dataset.os === MB.meta.platform) return;
+    delete SECTIONS[node.id];
+    node.remove();
+  });
   Object.keys(SECTIONS).forEach(function (id) {
     sectionRoot(id).querySelectorAll("[data-os], [data-store]").forEach(function (row) {
       var data = row.dataset;
