@@ -1054,6 +1054,8 @@
     togglePin: "pin",
     sleepTab: "moon",
     duplicateTab: "copy",
+    moveTab: "window",
+    moveToNewWindow: "window",
     bookmarkTab: "star",
     editBookmark: "edit",
     removeBookmark: "trash",

@@ -29,6 +29,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -1755,6 +1756,21 @@ enum Rules {
     Ready(FilterBackend),
 }
 
+/// The blocker of a window. The windows of a profile share everything of it but the sites that a person
+/// let through for a moment: that was said in one of them.
+pub struct AdBlocker {
+    shared: Rc<SharedBlocker>,
+    temp_allowed: RefCell<HashMap<String, Instant>>,
+}
+
+impl std::ops::Deref for AdBlocker {
+    type Target = SharedBlocker;
+
+    fn deref(&self) -> &SharedBlocker {
+        &self.shared
+    }
+}
+
 /// The blocker used by the browser: matcher + config + per-site pauses +
 /// session counters. Lives on the UI thread (shared via `Rc`).
 ///
@@ -1762,12 +1778,11 @@ enum Rules {
 /// [`configure`](Self::configure) never build or load `adblock::Engine` until
 /// the first website does: [`load`](Self::load) starts it on another thread and
 /// [`check_now`](Self::check_now) says when a request has to wait for it.
-pub struct AdBlocker {
+pub struct SharedBlocker {
     config: RefCell<AdBlockConfig>,
     blocked_network: Cell<u64>,
     blocked_cosmetic: Cell<u64>,
     paused: RefCell<HashSet<String>>,
-    temp_allowed: RefCell<HashMap<String, Instant>>,
     cache_path: RefCell<Option<PathBuf>>,
     override_rules_path: RefCell<Option<PathBuf>>,
     /// See [`leave_no_trace`](Self::leave_no_trace).
@@ -1786,12 +1801,11 @@ pub struct AdBlocker {
 impl AdBlocker {
     pub fn new(enabled: bool, paused_sites: &[String]) -> Self {
         let cfg = AdBlockConfig { enabled, ..AdBlockConfig::default() };
-        let blocker = Self {
+        let shared = SharedBlocker {
             config: RefCell::new(cfg),
             blocked_network: Cell::new(0),
             blocked_cosmetic: Cell::new(0),
             paused: RefCell::new(HashSet::new()),
-            temp_allowed: RefCell::new(HashMap::new()),
             cache_path: RefCell::new(None),
             override_rules_path: RefCell::new(None),
             disposable: RefCell::new(None),
@@ -1802,18 +1816,18 @@ impl AdBlocker {
             wake: RefCell::new(None),
             waiting: RefCell::new(Vec::new()),
         };
+        let blocker = Self { shared: Rc::new(shared), temp_allowed: RefCell::default() };
         blocker.set_paused_sites(paused_sites);
         blocker
     }
 
     pub fn with_filter_factory(enabled: bool, paused_sites: &[String], make: fn() -> Box<dyn ContentFilter>) -> Self {
         let cfg = AdBlockConfig { enabled, ..AdBlockConfig::default() };
-        let blocker = Self {
+        let shared = SharedBlocker {
             config: RefCell::new(cfg),
             blocked_network: Cell::new(0),
             blocked_cosmetic: Cell::new(0),
             paused: RefCell::new(HashSet::new()),
-            temp_allowed: RefCell::new(HashMap::new()),
             cache_path: RefCell::new(None),
             override_rules_path: RefCell::new(None),
             disposable: RefCell::new(None),
@@ -1824,8 +1838,14 @@ impl AdBlocker {
             wake: RefCell::new(None),
             waiting: RefCell::new(Vec::new()),
         };
+        let blocker = Self { shared: Rc::new(shared), temp_allowed: RefCell::default() };
         blocker.set_paused_sites(paused_sites);
         blocker
+    }
+
+    /// The same blocker for another window of the profile.
+    pub fn for_another_window(&self) -> Self {
+        Self { shared: Rc::clone(&self.shared), temp_allowed: RefCell::default() }
     }
 
     /// Updates blocker configuration and per-site pauses without eagerly
@@ -1972,6 +1992,22 @@ impl AdBlocker {
         let mut map = self.temp_allowed.borrow_mut();
         map.retain(|_, exp| *exp > now);
         map.insert(key, now + duration);
+    }
+
+    /// What was allowed for `url` for a moment, and until when: it goes with its tab to another window.
+    pub fn allowed_once(&self, url: &str) -> Option<(String, Instant)> {
+        let (key, now) = (normalize_host_key(url)?, Instant::now());
+        let map = self.temp_allowed.borrow();
+        // The host and the domain above it can both be allowed: what lasts longest counts.
+        let allowed = map.iter().filter(|(host, until)| **until > now && host_matches_domain(&key, host));
+        allowed.max_by_key(|(_, until)| **until).map(|(host, until)| (host.clone(), *until))
+    }
+
+    /// See [`allowed_once`](Self::allowed_once). What was allowed here for longer stays.
+    pub fn keep_allowed(&self, (host, until): (String, Instant)) {
+        let mut map = self.temp_allowed.borrow_mut();
+        let kept = map.entry(host).or_insert(until);
+        *kept = until.max(*kept);
     }
 
     /// Returns `true` if `url` (or bare host) is currently within a one-time
@@ -3273,6 +3309,30 @@ mod tests {
             PAGE,
             ResourceType::Script
         ));
+
+        // Only in the window where the person said so, and in the one that gets the tab.
+        let beside = blocker.for_another_window();
+        assert!(!beside.is_temporarily_allowed(ad_url));
+        assert!(beside.check(ad_url, PAGE, ResourceType::Script), "the rules are the same");
+        assert_eq!(blocker.allowed_once("https://elsewhere.test/"), None);
+        let allowed = blocker.allowed_once("https://sub.ad.doubleclick.net/pixel").expect("the host is allowed");
+        beside.keep_allowed(allowed);
+        assert!(beside.is_temporarily_allowed(ad_url));
+        // The longest time counts, on both sides.
+        let (from, to) = (blocker.for_another_window(), blocker.for_another_window());
+        for (host, seconds) in [("ad.test", 30), ("b.ad.test", 50), ("a.b.ad.test", 20)] {
+            from.allow_once_host_for(host, Duration::from_secs(seconds));
+        }
+        let longest = from.allowed_once("https://a.b.ad.test/").expect("all three are about it");
+        assert_eq!(longest.0, "b.ad.test");
+        to.allow_once_host_for("b.ad.test", Duration::from_secs(90));
+        let before = to.allowed_once("https://b.ad.test/");
+        to.keep_allowed(longest.clone());
+        assert_eq!(to.allowed_once("https://b.ad.test/"), before, "it was allowed here for longer");
+        from.allow_once_host_for("b.ad.test", Duration::from_secs(120));
+        let longer = from.allowed_once("https://b.ad.test/").expect("just allowed");
+        to.keep_allowed(longer.clone());
+        assert_eq!(to.allowed_once("https://b.ad.test/"), Some(longer));
 
         // Short expiry prunes cleanly and resumes blocking.
         let b2 = AdBlocker::new(true, &[]);

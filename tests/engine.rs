@@ -13,10 +13,8 @@ use gunwale::loads::LoadSeq;
 use gunwale::page_scripts::{font_sizes, hide_boxes, image_address_at, style};
 use gunwale::platform::{
     self, DownloadHooks, Engine, EngineOptions, PrivacyRequestPolicy, TabHooks, TabSignal, WebViewHost,
-    WindowThemeColors,
+    WindowEventSignal, WindowThemeColors,
 };
-#[cfg(not(windows))]
-use gunwale::platform::WindowEventSignal;
 use tao::dpi::LogicalSize;
 use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
@@ -135,8 +133,8 @@ thread_local! {
     static FOLDER: RefCell<PathBuf> = RefCell::default();
 }
 
-fn engine_of(chrome: &WebView, profile: &Path) -> Engine {
-    let downloads = DownloadHooks {
+fn download_hooks() -> DownloadHooks {
+    DownloadHooks {
         start: Rc::new(|_, _| None),
         start_at: Rc::new(|_, path| (0, path)),
         progress: Rc::new(|_, _, _| true),
@@ -146,8 +144,11 @@ fn engine_of(chrome: &WebView, profile: &Path) -> Engine {
         by_url: Rc::new(|_| None),
         ask_before_download: Rc::new(|| false),
         folder: Rc::new(|| FOLDER.with_borrow(PathBuf::clone)),
-    };
-    Engine::new(chrome, &Paths::under(profile), downloads, Rc::new(|| None))
+    }
+}
+
+fn engine_of(chrome: &WebView, profile: &Path) -> Engine {
+    Engine::new(chrome, &Paths::under(profile), download_hooks(), Rc::new(|| None))
 }
 
 /// An address where nothing listens.
@@ -298,6 +299,8 @@ fn main() {
                     tab_card(&page, &mut check);
                     drawer(&window, &page, &mut check);
                     later_script(&page, &mut check);
+                    #[cfg(windows)]
+                    another_window(target, &window, &page, &mut check);
                     drop(page);
                     ads(|hooks| page_of_a_tab(&engine, &host, &window, &mut context, options, hooks), &mut check);
                     #[cfg(windows)]
@@ -321,6 +324,8 @@ fn main() {
                     full_screen(target, &mut check);
                     #[cfg(windows)]
                     two_windows(target, &mut check);
+                    #[cfg(windows)]
+                    dragged_tab(target, &mut check);
                     #[cfg(windows)]
                     clearing(&engine, &view, &mut check);
                     #[cfg(not(windows))]
@@ -562,6 +567,159 @@ fn full_screen(
         platform::set_full_screen(&window, metrics(false));
         check(&format!("{state} comes back to its place"), &place(), &before);
     }
+}
+
+/// A tab goes to another window with its page as it is.
+#[cfg(windows)]
+fn another_window(
+    target: &tao::event_loop::EventLoopWindowTarget<Option<String>>,
+    home: &Window,
+    page: &WebView,
+    check: &mut dyn FnMut(&str, &str, &str) -> i32,
+) {
+    use tao::platform::windows::WindowExtWindows;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, GA_ROOT, GetAncestor};
+    use wry::WebViewExtWindows;
+
+    let window = WindowBuilder::new().with_inner_size(LogicalSize::new(500.0, 300.0)).build(target).expect("a window");
+    let asked = |script: &str| {
+        let (tell, told) = std::sync::mpsc::channel();
+        page.evaluate_script_with_callback(script, move |answer| tell.send(answer).unwrap_or_default())
+            .expect("the page runs scripts");
+        let mut answer = String::new();
+        wait_for(Duration::from_secs(5), || told.try_recv().map(|text| answer = text).is_ok());
+        answer
+    };
+    asked("window.typed = 'half a letter'; window.beats = 0; setInterval(function () { beats++; }, 20); 0");
+    let gone = WindowBuilder::new().with_visible(false).build(target).expect("a window");
+    // SAFETY: here and below, a window of this thread, and a plain query about a live one.
+    unsafe { DestroyWindow(HWND(gone.hwnd() as _)) }.expect("it ends");
+    let refused = platform::move_page(page, &gone);
+    let root = unsafe { GetAncestor(page.hwnd(), GA_ROOT) }.0 as isize;
+    let stays = format!("{refused} {} {}", root == home.hwnd(), asked("typed"));
+    check("a page that can't go stays as it is", &stays, "false true \"half a letter\"");
+    let moved = platform::move_page(page, &window);
+    let root = unsafe { GetAncestor(page.hwnd(), GA_ROOT) }.0 as isize;
+    check("a page goes to another window", &format!("{moved} {}", root == window.hwnd()), "true true");
+    let (before, start) = (asked("beats"), Instant::now());
+    wait_for(Duration::from_secs(5), || start.elapsed() > Duration::from_millis(300));
+    let runs = asked(&format!("typed + (beats > {before} ? ', and it goes on' : ', and it stands still')"));
+    check("with everything in it", &runs, "\"half a letter, and it goes on\"");
+    check("the keyboard stays with its window", &platform::refocus(&window).to_string(), "false");
+    // As in the browser: a window never ends with a page in it. That takes the page away from the engine
+    // without a word, and now and then the next page didn't load.
+    let back = format!("{} {}", platform::move_page(page, home), asked("typed"));
+    check("and back again", &back, "true \"half a letter\"");
+}
+
+/// The pointer takes a tab away from its strip, and its window hears of all that it does.
+#[cfg(windows)]
+fn dragged_tab(
+    target: &tao::event_loop::EventLoopWindowTarget<Option<String>>,
+    check: &mut dyn FnMut(&str, &str, &str) -> i32,
+) {
+    use base64::Engine;
+    use gunwale::drag_look::{DrawnLook, Look};
+    use gunwale::platform::DragStep;
+    use tao::platform::windows::WindowExtWindows;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
+    use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SendMessageW, WM_CANCELMODE, WM_LBUTTONUP, WM_MOUSEMOVE};
+
+    let window = || {
+        let builder = WindowBuilder::new().with_inner_size(LogicalSize::new(400.0, 300.0));
+        let window = builder.build(target).expect("a window");
+        platform::install_window_hooks(&window, Rc::new(|_| {}));
+        window
+    };
+    let (other, window) = (window(), window());
+    let hwnd = HWND(window.hwnd() as _);
+    let picture = |width, height| {
+        let mut file = std::io::Cursor::new(Vec::new());
+        let blue = image::RgbaImage::from_pixel(width, height, image::Rgba([0, 0, 255, 255]));
+        blue.write_to(&mut file, image::ImageFormat::Png).expect("a picture");
+        base64::engine::general_purpose::STANDARD.encode(file.into_inner())
+    };
+    let look = || {
+        let (tab, card) = (picture(60, 20), picture(90, 80));
+        let page = [1, 20, 88, 59];
+        let (window, window_hot, round, paper) = (Some(card), [9, 9], 5.0, [255; 3]);
+        let drawn = DrawnLook { tab, tab_hot: [9, 9], grab: 9.0, window, window_hot, page, round, paper };
+        Look::read(&drawn).expect("a look")
+    };
+    let origin = window.inner_position().expect("a place");
+    for (message, name) in [(WM_LBUTTONUP, "Drop"), (WM_CANCELMODE, "Cancel")] {
+        let told: Rc<RefCell<Vec<DragStep>>> = Rc::default();
+        let tell = Rc::clone(&told);
+        let hears = move |signal| {
+            if let WindowEventSignal::Dragged(step, _) = signal {
+                tell.borrow_mut().push(step);
+            }
+        };
+        let look = look();
+        let size = look.page_size();
+        let begins = platform::follow_pointer(&window, look, (origin.x, origin.y), None, false, Rc::new(hears));
+        platform::show_dragged_page(&image::RgbImage::from_pixel(88, 59, image::Rgb([255, 0, 0])));
+        // SAFETY: a live window of this thread.
+        unsafe {
+            for x in [20, 40, 60] {
+                SendMessageW(hwnd, WM_MOUSEMOVE, Some(WPARAM(1)), Some(LPARAM(x << 16 | x)));
+            }
+            // Right now: no button of a real mouse is down, and after a moment the drag would end by itself.
+            SendMessageW(hwnd, message, Some(WPARAM(0)), Some(LPARAM(60 << 16 | 60)));
+        }
+        // Nothing comes after its end.
+        wait_for(Duration::from_millis(300), || false);
+        platform::let_go_of_pointer(false);
+        let ends = told.borrow().iter().filter(|step| **step != DragStep::Move).count();
+        let last = told.borrow().last().map(|step| format!("{step:?}")).unwrap_or_default();
+        let is_fine = begins && size == Some((88, 59));
+        check(&format!("a dragged tab: {name}"), &format!("{is_fine} {last} {ends}"), &format!("true {name} 1"));
+    }
+    // The engine can let the pointer go for the whole window. Another window that takes it ends the drag.
+    let told: Rc<RefCell<Vec<DragStep>>> = Rc::default();
+    let tell = Rc::clone(&told);
+    let hears = move |signal| {
+        if let WindowEventSignal::Dragged(step, _) = signal {
+            tell.borrow_mut().push(step);
+        }
+    };
+    platform::follow_pointer(&window, look(), (origin.x, origin.y), None, false, Rc::new(hears));
+    // SAFETY: windows of this thread.
+    let has_pointer = || unsafe { GetCapture() } == hwnd;
+    let _ = unsafe { ReleaseCapture() };
+    let lost = !has_pointer();
+    // Less than the drag needs to see that no button is down.
+    wait_for(Duration::from_millis(140), has_pointer);
+    let again = format!("{lost} {}", has_pointer());
+    check("a drag that lost the pointer takes it again", &again, "true true");
+    unsafe { SetCapture(HWND(other.hwnd() as _)) };
+    let ends = format!("{:?}", told.borrow().iter().filter(|step| **step != DragStep::Move).collect::<Vec<_>>());
+    check("and ends when another window has it", &ends, "[Cancel]");
+    let _ = unsafe { ReleaseCapture() };
+    platform::let_go_of_pointer(false);
+    // The next drag begins while the last one is still there: its window went along and is out of sight, over
+    // the strip of another one.
+    let begins = |window, grip| {
+        platform::follow_pointer(window, look(), (origin.x, origin.y), grip, true, Rc::new(|_| {}));
+    };
+    begins(&window, Some((9, 9)));
+    platform::drag_is_over(true);
+    begins(&other, None);
+    let mut cloaked = 0u32;
+    // SAFETY: a live window of this thread, and a value that lives as long as the call.
+    let timer_is_gone = unsafe {
+        let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, std::ptr::from_mut(&mut cloaked).cast(), 4);
+        KillTimer(Some(hwnd), 0x6477).is_err()
+    };
+    platform::let_go_of_pointer(false);
+    check("a drag that never ended leaves nothing behind", &format!("{cloaked} {timer_is_gone}"), "0 true");
+    let middle = (f64::from(origin.x) + 200.0, f64::from(origin.y) + 150.0);
+    let seen = (platform::is_seen_at(&window, middle, None), platform::is_seen_at(&window, middle, Some(&window)));
+    let name = "the window under the pointer is found, also behind the one that goes along";
+    check(name, &format!("{seen:?}"), "(true, false)");
 }
 
 /// Only the active window may give its views the keyboard: that activates it.
@@ -966,18 +1124,40 @@ fn programs(page_with: impl FnOnce(TabHooks) -> WebView, check: &mut dyn FnMut(&
 
     let request = ask("kept");
     check("a file that a site gives is offered with its name", &request.suggested_name, "setup (1).exe");
-    let taken = request.offer.is_some_and(|offer| platform::take_offer(offer, 7, &dest, false));
+    let take = |offer, id, dest: &Path, hooks: &DownloadHooks| platform::take_offer(offer, id, dest, false, hooks);
+    let here = download_hooks();
+    let taken = request.offer.is_some_and(|offer| take(offer, 7, &dest, &here));
     check("the engine writes it", &taken.to_string(), "true");
+    let there = DownloadHooks {
+        finish: Rc::new(|id, _, path| ENDED.with_borrow_mut(|all| all.push((id + 100, path)))),
+        ..download_hooks()
+    };
+    let moves = |from, to| format!("{:?}", platform::move_downloads(Some(&view), from, to));
+    let moved = [moves(&there, &here), moves(&here, &there), moves(&here, &there)].join(" ");
+    check("it goes with its page, from the window that has it in its list", &moved, "[] [7] []");
     check("and the page stays for that long", &platform::has_downloads(&view).to_string(), "true");
     wait_for(Duration::from_secs(15), || {
         platform::check_downloads(Instant::now());
         ENDED.with_borrow(|all| !all.is_empty())
     });
     let ended = ENDED.take();
-    check("a program ends", &format!("{ended:?}"), &format!("{:?}", [(7, Some(&dest))]));
+    check("a program ends, and that window hears of it", &format!("{ended:?}"), &format!("{:?}", [(107, Some(&dest))]));
     let same = std::fs::read(&dest).is_ok_and(|file| file == program);
     check("whole, with one request to the site", &same.to_string(), "true");
     check("and the page may go", &platform::has_downloads(&view).to_string(), "false");
+
+    // Its page is in another window than its place in the list, and that one closes.
+    let other = folder.path().join("other.exe");
+    let taken = ask("other").offer.is_some_and(|offer| take(offer, 8, &other, &there));
+    let handed = [platform::move_downloads(None, &there, &here), platform::move_downloads(None, &here, &there)];
+    check("a window that closes hands over its list, wherever the pages are", &format!("{handed:?}"), "[[8], [8]]");
+    platform::end_downloads(&[], &here);
+    let before = platform::has_downloads(&view);
+    platform::end_downloads(&[], &there);
+    let ends = format!("{taken} {before} {}", platform::has_downloads(&view));
+    check("a download ends with the window that shows it, and with no other", &ends, "true true false");
+    let _ = std::fs::remove_file(other);
+    ENDED.take();
 
     let request = ask("refused");
     request.offer.into_iter().for_each(platform::drop_offer);

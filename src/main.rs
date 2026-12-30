@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use gunwale::app::{Browser, UserEvent, window_of};
+use gunwale::app::{Browser, Drags, DropPlace, MoveTo, Moves, Point, UserEvent, window_of};
 use gunwale::config::{self, Config, Paths, Session};
 use gunwale::favicons::{self, Fetcher, SharedFavicons};
 use gunwale::launch::{self, Launch, LaunchRequest};
@@ -17,9 +17,10 @@ use gunwale::navigation;
 use gunwale::owner_only;
 use gunwale::private_mode::{self, Ending};
 use gunwale::storage::{self, StorageHandle, StorageThread};
+use gunwale::tabs::TabId;
 use gunwale::timemachine::library::Handle as TimeMachine;
 use gunwale::update_install::{self, Helper};
-use gunwale::platform::{self, MenuChoice};
+use gunwale::platform::{self, MenuChoice, WindowEventSignal};
 use gunwale::{autofill, branding, i18n, keys};
 use tao::event::{ElementState, Event, MouseButton, WindowEvent};
 use gunwale::webapps::{WebApp, WebApps};
@@ -260,6 +261,100 @@ fn open_request(
     }
 }
 
+/// The answer of a script names the tab that was asked. That one can be in another window by now, long after
+/// everything that its page told before the move ([`Moves`]).
+fn follow_page(windows: &HashMap<WindowId, Browser>, mut event: UserEvent) -> UserEvent {
+    if let UserEvent::Script { window, tab, view, .. } = &mut event
+        && windows.get(window).is_none_or(|b| !b.has_tab(*tab))
+        && let Some((id, now)) = windows.iter().find_map(|(id, b)| Some((*id, b.tab_of(*view)?)))
+    {
+        (*window, *tab) = (id, now);
+    }
+    event
+}
+
+/// One more normal window, beside the one in front, with the tabs of `session`.
+fn open_beside(
+    target: &EventLoopWindowTarget<UserEvent>,
+    profile: &mut Profile,
+    windows: &mut HashMap<WindowId, Browser>,
+    primary: &mut Option<WindowId>,
+    focused: &mut WindowId,
+    session: Session,
+) {
+    let front = primary.and_then(|id| windows.get(&id));
+    let beside = front.or_else(|| any_of_profile(windows));
+    let config = beside.map_or_else(|| config::load_config(&profile.paths.config_file()), |b| b.config().clone());
+    if beside.is_none() {
+        profile.forget_own_pages(&config);
+    }
+    match profile.window(target, config, session, &[], beside, None) {
+        Ok(b) => {
+            *focused = b.window_id();
+            *primary = Some(*focused);
+            windows.insert(*focused, b);
+        }
+        Err(e) => tracing::error!("could not open a window: {e}"),
+    }
+}
+
+/// A tab goes to another normal window, or to a new one. That window and the page are there before the tab
+/// leaves its own, so nothing is lost when one of them can't. `at` is where it was dropped, and `place` where
+/// the strip there made room for it. Returns the window that has it now.
+#[allow(clippy::too_many_arguments)]
+fn move_tab(
+    target: &EventLoopWindowTarget<UserEvent>,
+    profile: &mut Profile,
+    windows: &mut HashMap<WindowId, Browser>,
+    primary: &mut Option<WindowId>,
+    focused: &mut WindowId,
+    moves: &mut Moves,
+    (from, tab): (WindowId, TabId),
+    to: MoveTo,
+    at: Option<Point>,
+    place: Option<DropPlace>,
+) -> Option<WindowId> {
+    let source = windows.get(&from).filter(|b| b.can_move(tab, to))?;
+    let there = match to {
+        MoveTo::Window(number) => {
+            windows.values().find(|b| b.is_normal() && b.number() == number).map(Browser::window_id)
+        }
+        MoveTo::NewWindow => {
+            let empty = || Session { arriving: true, ..Default::default() };
+            let session = at.map_or_else(empty, |at| source.window_at(at));
+            match profile.window(target, source.config().clone(), session, &[], Some(source), None) {
+                Ok(b) => {
+                    let id = b.window_id();
+                    windows.insert(id, b);
+                    Some(id)
+                }
+                Err(e) => {
+                    tracing::error!("could not open a window: {e}");
+                    None
+                }
+            }
+        }
+    };
+    let there = there?;
+    let [Some(source), Some(window)] = windows.get_disjoint_mut([&from, &there]) else { return None };
+    if !source.send_page(tab, window) {
+        if to == MoveTo::NewWindow {
+            window.stay_away();
+        }
+        return None;
+    }
+    let moved = source.give_tab(tab, window)?;
+    let new = window.take_tab(moved, place);
+    moves.begin((from, tab), (there, new));
+    if let Some(at) = at.filter(|_| to != MoveTo::NewWindow && place.is_none()) {
+        window.settle_at(new, at);
+    }
+    let _ = profile.proxy.send_event(UserEvent::TabMoved { window: from, tab });
+    window.raise(None);
+    (*primary, *focused) = (Some(there), there);
+    Some(there)
+}
+
 fn main() {
     platform::search_only_the_system();
     if !branding::FROM_STORE
@@ -397,7 +492,13 @@ fn main() {
                         id: WindowId,
                         ending: bool| {
         if let Some(mut browser) = windows.remove(&id) {
-            let other = windows.iter_mut().find(|(_, b)| b.is_normal());
+            let mut other = windows.iter_mut().find(|(_, b)| b.is_normal());
+            if !ending
+                && !browser.is_private()
+                && let Some((_, other)) = &mut other
+            {
+                browser.hand_over_files(other);
+            }
             browser.shutdown(ending || other.is_none(), ending);
             if *primary == Some(id) {
                 *primary = other.as_ref().map(|(id, _)| **id);
@@ -418,6 +519,7 @@ fn main() {
         }
     };
 
+    let (mut moves, mut drags) = (Moves::default(), Drags::default());
     let mut restart: Option<Helper> = None;
     let mut relaunch = false;
     let mut ending: Option<Ending> = None;
@@ -468,7 +570,57 @@ fn main() {
                 }
                 _ => {}
             },
-            Event::UserEvent(user_event) => match user_event {
+            Event::UserEvent(user_event) => match follow_page(&windows, moves.redirect(user_event)) {
+                UserEvent::NewWindow => {
+                    let front = primary_window_id.and_then(|id| windows.get(&id));
+                    let (primary, focused) = (&mut primary_window_id, &mut focused_window);
+                    if let Some(session) = front.map(Browser::new_window) {
+                        open_beside(target, &mut profile, &mut windows, primary, focused, session);
+                    } else {
+                        // It is the first normal one, with its tabs.
+                        open_request(target, &mut profile, &mut windows, primary, focused, LaunchRequest::default());
+                    }
+                }
+                UserEvent::MoveTab { window, tab, to } => {
+                    move_tab(
+                        target,
+                        &mut profile,
+                        &mut windows,
+                        &mut primary_window_id,
+                        &mut focused_window,
+                        &mut moves,
+                        (window, tab),
+                        to,
+                        None,
+                        None,
+                    );
+                }
+                UserEvent::WindowSignal { window, signal: WindowEventSignal::Dragged(step, at) } => {
+                    drags.step(&mut windows, window, step, at);
+                }
+                UserEvent::DropTab { window, tab, at } => {
+                    // Its own window first: where the system doesn't say what covers what, that is in front.
+                    let is_other = |b: &&Browser| b.window_id() != window && b.is_seen_at(at);
+                    let is_home = windows.get(&window).is_some_and(|b| b.is_seen_at(at));
+                    let other = windows.values().find(is_other).filter(|_| !is_home);
+                    let to = other.map_or(MoveTo::NewWindow, |b| MoveTo::Window(b.number()));
+                    if let Some(alone) = windows.get(&window).filter(|b| !b.can_move(tab, to)) {
+                        alone.follow_its_tab(tab, at);
+                    }
+                    move_tab(
+                        target,
+                        &mut profile,
+                        &mut windows,
+                        &mut primary_window_id,
+                        &mut focused_window,
+                        &mut moves,
+                        (window, tab),
+                        to,
+                        Some(at),
+                        None,
+                    );
+                }
+                UserEvent::TabMoved { window, tab } => moves.end((window, tab)),
                 UserEvent::OpenPrivateWindow { urls } => {
                     let request = LaunchRequest { urls, private: true, ..Default::default() };
                     open_request(target, &mut profile, &mut windows, &mut primary_window_id, &mut focused_window, request);
@@ -486,23 +638,19 @@ fn main() {
                         b.handle_user_event(UserEvent::Storage(ev.clone()));
                     }
                 }
+                UserEvent::AdblockLoaded { window: None } => {
+                    for b in windows.values_mut().filter(|b| !b.is_private()) {
+                        b.handle_user_event(UserEvent::AdblockLoaded { window: None });
+                    }
+                }
                 UserEvent::News { from, news } => {
                     for (_, b) in windows.iter_mut().filter(|(id, b)| **id != from && !b.is_private()) {
                         b.handle_user_event(UserEvent::News { from, news: news.clone() });
                     }
                 }
                 UserEvent::OpenWindow { session } => {
-                    if let Some(beside) = primary_window_id.and_then(|id| windows.get(&id)) {
-                        let opened = profile.window(target, beside.config().clone(), *session, &[], Some(beside), None);
-                        match opened {
-                            Ok(b) => {
-                                focused_window = b.window_id();
-                                primary_window_id = Some(focused_window);
-                                windows.insert(focused_window, b);
-                            }
-                            Err(e) => tracing::error!("could not open a window: {e}"),
-                        }
-                    }
+                    let (primary, focused) = (&mut primary_window_id, &mut focused_window);
+                    open_beside(target, &mut profile, &mut windows, primary, focused, *session);
                 }
                 UserEvent::Menu(MenuChoice::Quit) => {
                     // As the close button of every window: one with several tabs may ask first.
@@ -519,19 +667,37 @@ fn main() {
                 }
                 UserEvent::Extension { window, event } if !windows.contains_key(&window) => event.discard(),
                 other => {
-                    if let Some(win_id) = event_window_id(&other)
-                        && let Some(b) = windows.get_mut(&win_id)
-                    {
-                        b.handle_user_event(other);
+                    let here = event_window_id(&other).filter(|id| windows.contains_key(id));
+                    // The window of a download closed, and another one goes on with it.
+                    let heir = || other.download().and_then(|file| windows.iter().find(|(_, b)| b.has_download(file)));
+                    match here.or_else(|| heir().map(|(&id, _)| id)).and_then(|id| windows.get_mut(&id)) {
+                        Some(b) => b.handle_user_event(other),
+                        None => other.let_go(),
                     }
                 }
             },
             // The system ends the program (Quit in the Dock, end of the session).
             Event::LoopDestroyed => quit = true,
             Event::MainEventsCleared => {
+                while let Some(dropped) = drags.next(&mut windows) {
+                    let there = move_tab(
+                        target,
+                        &mut profile,
+                        &mut windows,
+                        &mut primary_window_id,
+                        &mut focused_window,
+                        &mut moves,
+                        (dropped.from, dropped.tab),
+                        dropped.to,
+                        Some(dropped.at),
+                        dropped.place,
+                    );
+                    drags.landed(&mut windows, dropped.from, dropped.to, there);
+                }
                 for b in windows.values_mut() {
                     b.flush();
                 }
+                drags.after_events(&mut windows);
             }
             _ => {}
         }
@@ -584,7 +750,7 @@ fn main() {
         }
 
         let now = Instant::now();
-        let next_wake = windows.values_mut().filter_map(|b| b.tick(now)).min();
+        let next_wake = windows.values_mut().filter_map(|b| b.tick(now)).chain(drags.wake_at()).min();
         platform::wake_at(next_wake);
         *control_flow = match next_wake {
             Some(when) => ControlFlow::WaitUntil(when),
@@ -612,6 +778,7 @@ fn event_window_id(event: &UserEvent) -> Option<WindowId> {
         | UserEvent::Script { window, .. }
         | UserEvent::Download { window, .. }
         | UserEvent::CardPicture { window, .. }
+        | UserEvent::DragPicture { window, .. }
         | UserEvent::TimeMachine { window, .. }
         | UserEvent::TabMemory { window, .. }
         | UserEvent::DrawerMoves { window }
@@ -623,15 +790,19 @@ fn event_window_id(event: &UserEvent) -> Option<WindowId> {
         | UserEvent::MigrationLoaded { window, .. }
         | UserEvent::MigrationProgress { window, .. }
         | UserEvent::MigrationPreview { window, .. }
-        | UserEvent::AdblockLoaded { window }
         | UserEvent::ListsChecked { window, .. }
         | UserEvent::DiagnosticsReady { window, .. }
         | UserEvent::Extension { window, .. }
         | UserEvent::DeferredNavigationAbort { window, .. }
         | UserEvent::UninstallStarted { window, .. }
         | UserEvent::WindowSignal { window, .. } => Some(*window),
+        UserEvent::AdblockLoaded { window } => *window,
         UserEvent::Storage(_)
         | UserEvent::OpenWindow { .. }
+        | UserEvent::NewWindow
+        | UserEvent::MoveTab { .. }
+        | UserEvent::DropTab { .. }
+        | UserEvent::TabMoved { .. }
         | UserEvent::News { .. }
         | UserEvent::Menu(_)
         | UserEvent::OpenPrivateWindow { .. }

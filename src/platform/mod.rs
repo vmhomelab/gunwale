@@ -48,7 +48,7 @@
 //! * [`edit`] — native undo, cut, copy, paste and select all in a page.
 //! * [`refocus`] — the window is active again: the keyboard goes back to the view that had it.
 //! * [`take_offer`], [`drop_offer`], [`offered_bytes`], [`check_downloads`], [`keep_download`],
-//!   [`pause_download`], [`has_downloads`] and [`end_downloads`] — the files that the engine writes
+//!   [`pause_download`], [`has_downloads`], [`move_downloads`] and [`end_downloads`] — the files that the engine writes
 //!   itself (Windows).
 //! * [`copy_text`], [`copy_secret`], [`copy_image`] — the system clipboard. Scripts may only write to it while
 //!   their page has the keyboard, which the top bar never has when a menu closes.
@@ -108,6 +108,8 @@ mod windows;
 #[cfg(target_os = "windows")]
 mod windows_downloads;
 #[cfg(target_os = "windows")]
+mod windows_drag;
+#[cfg(target_os = "windows")]
 mod windows_edge;
 #[cfg(target_os = "windows")]
 mod windows_extensions;
@@ -115,7 +117,12 @@ mod windows_extensions;
 pub use windows::*;
 #[cfg(target_os = "windows")]
 pub use windows_downloads::{
-    check_downloads, drop_offer, end_downloads, has_downloads, keep_download, offered_bytes, pause_download, take_offer,
+    check_downloads, drop_offer, end_downloads, has_downloads, keep_download, move_downloads, offered_bytes,
+    pause_download, take_offer,
+};
+#[cfg(target_os = "windows")]
+pub use windows_drag::{
+    bring_dragged_window, drag_is_over, fade_dragged, follow_pointer, is_seen_at, let_go_of_pointer, show_dragged_page,
 };
 #[cfg(target_os = "windows")]
 pub use windows_edge::DrawerEdge;
@@ -147,11 +154,13 @@ mod no_offers {
     use std::path::Path;
     use std::time::Instant;
 
+    use super::DownloadHooks;
+
     pub fn offered_bytes(_token: u64) -> u64 {
         0
     }
     pub fn drop_offer(_token: u64) {}
-    pub fn take_offer(_token: u64, _id: u64, _dest: &Path, _replaces: bool) -> bool {
+    pub fn take_offer(_token: u64, _id: u64, _dest: &Path, _replaces: bool, _hooks: &DownloadHooks) -> bool {
         false
     }
     pub fn pause_download(_id: u64, _paused: bool) -> bool {
@@ -164,7 +173,10 @@ mod no_offers {
     pub fn has_downloads(_view: &wry::WebView) -> bool {
         false
     }
-    pub fn end_downloads(_view: &wry::WebView) {}
+    pub fn move_downloads(_view: Option<&wry::WebView>, _from: &DownloadHooks, _to: &DownloadHooks) -> Vec<u64> {
+        Vec::new()
+    }
+    pub fn end_downloads(_views: &[&wry::WebView], _hooks: &DownloadHooks) {}
 }
 #[cfg(not(target_os = "windows"))]
 pub use no_offers::*;
@@ -689,6 +701,55 @@ pub struct DownloadHooks {
     pub folder: Rc<dyn Fn() -> PathBuf>,
 }
 
+/// A dragged tab stays with the top bar, which only says where it was dropped.
+#[cfg(not(target_os = "windows"))]
+mod no_drags {
+    use std::rc::Rc;
+
+    use tao::window::Window;
+
+    use super::WindowEventSignal;
+    use crate::drag_look::Look;
+
+    pub fn follow_pointer(
+        _window: &Window,
+        _look: Look,
+        _at: (i32, i32),
+        _grip: Option<(i32, i32)>,
+        _still: bool,
+        _tell: Rc<dyn Fn(WindowEventSignal)>,
+    ) -> bool {
+        false
+    }
+
+    pub fn bring_dragged_window() {}
+
+    pub fn show_dragged_page(_page: &image::RgbImage) {}
+
+    pub fn drag_is_over(_over: bool) {}
+
+    pub fn let_go_of_pointer(_waits: bool) {}
+
+    pub fn fade_dragged() {}
+
+    /// What covers the window at this place isn't told.
+    pub fn is_seen_at(window: &Window, at: (f64, f64), _except: Option<&Window>) -> bool {
+        super::is_inside(window, at)
+    }
+}
+#[cfg(not(target_os = "windows"))]
+pub use no_drags::{
+    bring_dragged_window, drag_is_over, fade_dragged, follow_pointer, is_seen_at, let_go_of_pointer, show_dragged_page,
+};
+
+#[cfg(not(target_os = "windows"))]
+fn is_inside(window: &tao::window::Window, (x, y): (f64, f64)) -> bool {
+    let Ok(corner) = window.outer_position() else { return false };
+    let (size, corner) = (window.outer_size(), (f64::from(corner.x), f64::from(corner.y)));
+    let is_in = |at: f64, from: f64, long: u32| at >= from && at < from + f64::from(long);
+    window.is_visible() && !window.is_minimized() && is_in(x, corner.0, size.width) && is_in(y, corner.1, size.height)
+}
+
 /// Cmd does what Ctrl does elsewhere, and both exist.
 pub const MAC_KEYS: bool = cfg!(target_os = "macos");
 
@@ -709,6 +770,17 @@ pub enum WindowEventSignal {
     PowerChanged,
     /// The system went from light to dark, or back.
     SystemThemeChanged,
+    /// A tab of the window is dragged (`FOLLOWS_DRAGS`), and the pointer is here on the screen.
+    Dragged(DragStep, (i32, i32)),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragStep {
+    Move,
+    /// The button was let go.
+    Drop,
+    /// The person thought better of it.
+    Cancel,
 }
 
 /// Draggable titlebar geometry in logical pixels, used by native frameless
