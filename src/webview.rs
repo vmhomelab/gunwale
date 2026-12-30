@@ -248,8 +248,8 @@ pub struct Page(TabView);
 struct Parked {
     view: WebView,
     owner: Owner,
-    /// Its place among the pages of the engine, for as long as it lives.
-    place: Option<SitePlace>,
+    /// Its place among the pages of the engine: it ends with the page.
+    _place: Option<SitePlace>,
 }
 
 /// The owner of a page that outlives its tab.
@@ -1283,7 +1283,7 @@ impl Views {
                 if let Err(e) = view.set_visible(false).and_then(|()| view.load_url("about:blank")) {
                     tracing::warn!("a page could not be put away for its download: {e}");
                 }
-                self.parked.push(Parked { view, owner, place });
+                self.parked.push(Parked { view, owner, _place: place });
             } else {
                 end(view);
             }
@@ -1314,7 +1314,7 @@ impl Views {
                 if let Err(e) = view.set_visible(false).and_then(|()| view.load_url("about:blank")) {
                     tracing::warn!("a page could not be put away for its download: {e}");
                 }
-                Parked { view, owner, place }
+                Parked { view, owner, _place: place }
             })
             .chain(self.parked.drain(..))
             .collect();
